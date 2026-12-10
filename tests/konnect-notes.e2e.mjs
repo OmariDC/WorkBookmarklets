@@ -1274,13 +1274,17 @@ async function ownerHelpers() {
     const add = (html) => { const d = document.createElement('div'); d.innerHTML = html; document.body.appendChild(d); return d; };
     const call = add('<button ng-click="setCallType(\\'Customer\\')" id="custCall">Customer Call</button>');
     const custModal = add('<div class="modal" id="custModal" style="display:none"><input ng-model="customer.FullName"><input ng-model="customer.Mobile1"><input ng-model="customer.PostCode"><input ng-model="customer.EmailAddress">' +
-      '<select ng-model="selected.dealer"><option>(Select)</option><option>Stellantis &amp;You Preston</option></select><select ng-model="customer.VehicleBadgeID"><option>(Select)</option><option>Peugeot</option><option>Stellantis &amp;You</option></select><button ng-click="ok()" id="custSave">Save</button></div>');
+      '<select ng-model="selected.dealer"><option>(Select a Dealer)</option></select><select ng-model="customer.VehicleBadgeID"><option>(Select)</option><option>Peugeot</option><option>Stellantis &amp;You</option></select><button ng-click="ok()" id="custSave">Save</button></div>');
     const leadModal = add('<div class="modal" id="leadModal" style="display:none"><label><input type="radio" name="salesOptions" value="true">Regular Sales Lead</label><label><input type="radio" name="salesOptions" value="false" checked>The Sales Event</label>' +
       '<select ng-model="selected.Badge"><option>(Select a Brand)</option><option>Peugeot</option></select><select ng-model="selected.campaignID"><option>(Select a Campaign)</option><option>Peugeot - Enquiry - New</option><option>Peugeot - Enquiry - Used</option><option>Peugeot - Motability</option></select><button ng-click="ok()" id="leadSave">Save</button></div>');
     document.querySelector('#custCall').addEventListener('click', () => { window.steps.push('customer call'); call.innerHTML = '<button ng-click="showCustomerModal($event)" id="newCust">New Customer</button>';
-      document.querySelector('#newCust').addEventListener('click', () => { document.querySelector('#custModal').style.display = 'block'; }); });
+      // Konnect's dealer list fills in a moment after the form opens.
+      document.querySelector('#newCust').addEventListener('click', () => { document.querySelector('#custModal').style.display = 'block';
+        setTimeout(() => { document.querySelector('#custModal [ng-model="selected.dealer"]').insertAdjacentHTML('beforeend', '<option>Stellantis &amp;You Crawley</option><option>Stellantis &amp;You Preston</option>'); }, 700); }); });
     document.querySelector('#custSave').addEventListener('click', () => {
-      window.steps.push('customer saved: ' + document.querySelector('[ng-model="customer.FullName"]').value);
+      // Konnect will not save a customer without a dealer.
+      if (/select/i.test(document.querySelector('#custModal [ng-model="selected.dealer"]').selectedOptions[0].textContent)) { window.steps.push('save refused: no dealer'); return; }
+      window.steps.push('customer saved: ' + document.querySelector('[ng-model="customer.FullName"]').value + ' at ' + document.querySelector('#custModal [ng-model="selected.dealer"]').selectedOptions[0].textContent);
       document.querySelector('#custModal').style.display = 'none';
       call.innerHTML = '';
       const select = document.querySelector('#callOutcome');
@@ -1327,6 +1331,7 @@ async function ownerHelpers() {
   const openedOn = await page.evaluate(() => window.dealersAtOpen);
   check('inbound one button: the dealership chosen in the booking is on the lead before the diary opens, both times', openedOn.length === 2 && openedOn.every((d) => d === 'Stellantis &You Preston'), openedOn);
   check('inbound one button: Customer Call is pressed and the customer saved', at('customer call') === 0 && at('customer saved: Jo Example') === 1, steps);
+  check('inbound one button: the dealer list fills in late and the customer is still saved on the chosen dealership', steps[1] === 'customer saved: Jo Example at Stellantis &You Preston' && at('save refused') === -1, steps);
   check('inbound one button: Booking Opportunity, then a regular lead on the brand\'s new enquiry campaign', at('call outcome: Booking Opportunity') === 2 && at('lead saved: Peugeot - Enquiry - New, regular true') === 3, steps);
   check('inbound one button: the diary is opened once before anything is in Call Notes', at('diary opened, notes empty') === 4, steps);
   check('inbound one button: lead type, brand, source and lead request are set', at('LeadTypeID: New') > 4 && at('ChannelBadgeID: Peugeot') > 4 && at('SourceOfEnquiryID: Phone call') > 4 && at('LeadRequestID: Enquiry - New') > 4, steps);

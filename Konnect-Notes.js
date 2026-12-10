@@ -9,7 +9,7 @@
   }
 
   const KN = window.KonnectNotes = {
-    version: '1.29.5'
+    version: '1.29.6'
   };
 
   /* Where the phrases and booking engine are fetched from. A test
@@ -4761,12 +4761,32 @@
     return has('Stellantis &You') ? 'Stellantis &You' : '';
   }
 
+  /* True when the customer form's Dealer box is on this dealer. */
+  function customerDealerIs(modal, dealer) {
+    const box = modal.querySelector('select[ng-model="selected.dealer"]');
+    return !!box && normaliseText(selectedText(box)).toLowerCase() === normaliseText(dealer).toLowerCase();
+  }
+
   /* Sets Dealer (if given and not already set) then waits for the Brand list
-     that loads for it and picks the brand. Returns the names of the fields set. */
+     that loads for it and picks the brand. Returns the names of the fields set.
+     Konnect fills the dealer list a moment after the form opens, so the dealer
+     is set once it is offered and checked again after it settles. */
   async function setDealerAndBrand(modal, dealer, brand) {
     const filled = [];
-    const dealerSelect = modal.querySelector('select[ng-model="selected.dealer"]');
-    if (dealerSelect && dealer && setLeadControl(dealerSelect, dealer)) filled.push('Dealer');
+    const dealerBox = () => modal.querySelector('select[ng-model="selected.dealer"]');
+    const offered = () => {
+      const box = dealerBox();
+      return box && Array.from(box.options).some((o) => normaliseText(o.textContent).toLowerCase() === normaliseText(dealer).toLowerCase()) ? box : null;
+    };
+    if (dealer && dealerBox() && !customerDealerIs(modal, dealer)) {
+      for (let attempt = 0; attempt < 3 && !customerDealerIs(modal, dealer); attempt += 1) {
+        const box = await waitFor(offered, 6000);
+        if (!box) break;
+        setLeadControl(box, dealer);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      if (customerDealerIs(modal, dealer)) filled.push('Dealer');
+    }
     const brandSelect = await waitFor(() => {
       const select = modal.querySelector('select[ng-model="customer.VehicleBadgeID"]');
       return select && select.options.length > 1 ? select : null;
@@ -4986,6 +5006,10 @@
     put('input[ng-model^="customer.Mobile"]', String(c.mobile || '').replace(/\s+/g, ''), 'Mobile 1');
     put('input[ng-model="customer.EmailAddress"]', c.email, 'Email');
     filled.push(...await setDealerAndBrand(modal, c.dealer, c.brand));
+    if (c.dealer && !customerDealerIs(modal, c.dealer)) {
+      showToast(`The form's Dealer box did not take ${dealerLabel(c.dealer)}. Choose it there and press Save.`);
+      return false;
+    }
     inbound.pending = true;
     /* Saved straight away: anything wrong can be changed later in Edit Customer Details. */
     const saved = await saveCustomerModal(modal);
