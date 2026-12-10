@@ -928,6 +928,8 @@ console.error('[SLA Manager] Panel failed to render after queue check:', error);
 alert('SLA Manager: the panel failed to load after checking the queue.\n\n' + (error && error.stack ? error.stack : error) + '\n\nPlease report this exact message.');
 }
 if (lastStuckQueueText) showToast(lastStuckQueueText);
+const unmatched = queueNamesUnmatchedText(getAgentRoster().map((a) => a.name), loadAgentQueueSnapshot().agents);
+if (unmatched) showToast(unmatched, 30000);
 } finally {
 navigating = false;
 hidePageFlashOverlay();
@@ -2916,6 +2918,38 @@ function normalizeAgentName(name) {
 return String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
+// Pure. The words of an agent's name: lower case, accents and punctuation gone.
+function agentNameWords(name) {
+return String(name || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().match(/[a-z]+/g) || [];
+}
+
+// Pure. An agent's entry on Queue by Agent. The queue page and the online
+// list do not always write a name the same way (order, an extra word,
+// punctuation), so all the words of the shorter name in the longer one is a
+// match, when only one queue entry fits.
+function queueEntryForAgent(name, queueAgents) {
+const key = normalizeAgentName(name);
+const exact = (queueAgents || []).find((q) => normalizeAgentName(q.agentName) === key);
+if (exact || !key) return exact || null;
+const words = agentNameWords(name);
+if (words.length < 2) return null;
+const hits = (queueAgents || []).filter((q) => {
+const other = agentNameWords(q.agentName);
+if (other.length < 2) return false;
+const [few, many] = words.length <= other.length ? [words, other] : [other, words];
+return few.every((w) => many.includes(w));
+});
+return hits.length === 1 ? hits[0] : null;
+}
+
+// Pure. Said after a Queue read whose names match no agent online, so the
+// counts are not silently missing. Agent names only, no customers.
+function queueNamesUnmatchedText(rosterNames, queueAgents) {
+if (!rosterNames.length || !queueAgents.length) return '';
+if (rosterNames.some((name) => queueEntryForAgent(name, queueAgents))) return '';
+return `Read Queue by Agent, but none of its names matched the agents online, so no counts are shown. It shows: ${queueAgents.map((q) => q.agentName).join(', ')}. Please report this.`;
+}
+
 // Leads each agent holds in this queue, keyed by agent id. Returns null
 // (meaning use random) if the scan fails or no assigned name matches a roster
 // agent, since counting nothing would bias every leftover to the same people.
@@ -3400,6 +3434,10 @@ check('only Pending leads: no tiers', teamTodayRows([], fairShareTally([entry('A
 const merged = mergeQueueDone({ savedAt: 'then', agents: { 'agent alpha': { name: 'Agent Alpha', ids: ['a'] } } }, [{ agentName: 'Agent  Alpha', doneIds: ['a', 'b', ''] }, { agentName: 'Agent Bravo', doneIds: [] }], 'now');
 check('a done row read twice counts once, a row with no contact is not counted, and an agent with none done still has an entry', [merged.savedAt, merged.agents['agent alpha'].ids, merged.agents['agent bravo'].ids], ['then', ['a', 'b'], []]);
 check('the fingerprint is the same however the contact is written, and empty for none', [queueItemId('Pat@Example.com ', '07700 900123') === queueItemId('pat@example.com', '+447700900123'), queueItemId('', ''), queueItemId('pat@example.com', '') !== queueItemId('sam@example.com', '')], [true, '', true]);
+const qa = [{ agentName: 'Alpha Agent' }, { agentName: 'Agent Bravo (Customer Hub)' }, { agentName: "Charlie O'Agent" }, { agentName: 'Delta Agent' }, { agentName: 'Delta Agentson' }];
+check('a queue name is matched in another order, with an extra word, or punctuation', ['Agent Alpha', 'agent  bravo', 'Charlie OAgent', 'Charlie O Agent'].map((n) => (queueEntryForAgent(n, qa) || {}).agentName || ''), ['Alpha Agent', 'Agent Bravo (Customer Hub)', '', "Charlie O'Agent"]);
+check('a single word or two possible matches is not a match', [queueEntryForAgent('Delta', qa), queueEntryForAgent('Agent', qa)], [null, null]);
+check('names that match nothing are reported, one match is enough to say nothing', [queueNamesUnmatchedText(['Echo Agent'], qa).includes('It shows: Alpha Agent, '), queueNamesUnmatchedText(['Echo Agent', 'Agent Alpha'], qa)], [true, '']);
 check('one agent behind the rest', fairShareGapText(['Agent Alpha', 'Agent Bravo', 'Agent Charlie'], tally), 'Agent Charlie has 4 fewer than the others today.');
 check('two agents behind', fairShareGapText(['Agent Alpha', 'Agent Charlie', 'Agent Delta'], fairShareTally(log.filter((e) => e.agent !== 'Agent Charlie'))), 'Agent Charlie and Agent Delta have 9 fewer than the others today.');
 check('a small gap says nothing', fairShareGapText(['Agent Alpha', 'Agent Bravo'], tally), '');
@@ -3920,9 +3958,8 @@ return `<div class="sla-small">${label}</div>`;
 // Not-done counts come from the last Queue by Agent snapshot, matched by
 // name since it has no agent id.
 const queueSnapshot = loadAgentQueueSnapshot();
-const queueByName = new Map(queueSnapshot.agents.map((q) => [normalizeAgentName(q.agentName), q]));
 return agents.map(a => {
-const queueInfo = queueByName.get(normalizeAgentName(a.name));
+const queueInfo = queueEntryForAgent(a.name, queueSnapshot.agents);
 const queueBadge = queueInfo
 ? `<b title="${queueInfo.notDoneCount} not yet called, out of the last ${queueInfo.totalShown} queued (as of ${escapeHtml(new Date(queueSnapshot.scannedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))})">${queueInfo.notDoneCount}</b>`
 : '';
