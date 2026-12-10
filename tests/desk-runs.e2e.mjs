@@ -1355,55 +1355,52 @@ async function emailOnlyByName() {
   await context.close();
 }
 
-// TEMPORARY Close all: the owner's assigned leads from SLA Manager's list,
-// each searched for from Shift Start and closed, every open lead on it.
+// TEMPORARY Close all: the unassigned MB Mail leads on SLA Manager's lists,
+// each searched for from Shift Start, its open MB Mail leads closed, and
+// nothing stops it.
 async function closeAll() {
   console.log('\nClose all (temporary)');
-  const open = (id, campaign) => ({ ID: id, CampaignName: campaign, OutcomeFullHierarchy: 'None', SourceName: 'AA Cars', notes: '' });
+  const lead = (id, source, outcome = 'None') => ({ ID: id, CampaignName: 'DS - Enquiry - New', OutcomeFullHierarchy: outcome, SourceName: source, notes: '' });
   const { context, page, errors } = await openDesk({
     status: 'Available',
     customers: [
-      { id: 'dan', name: 'Dan Davis', email: 'dan.davis@example.com', phone: '07700 900131', leads: [open('dan-1', 'DS - Enquiry - New'), open('dan-2', 'DS - Enquiry - Used')] },
-      { id: 'eve', name: 'Eve Evans', email: 'eve.evans@example.com', phone: '', leads: [open('eve-1', 'Vauxhall - Email Only')] },
-      { id: 'pat', name: 'Pat Other', email: 'pat.other@example.com', phone: '07700 900133', leads: [open('pat-1', 'Vauxhall - Enquiry - New')] },
-      { id: 'ray', name: 'Ray Rowe', email: '', phone: '07700 900134', leads: [open('ray-1', 'Peugeot - Enquiry - New')] }
+      { id: 'dan', name: 'Dan Davis', email: 'dan.davis@example.com', phone: '07700 900131', leads: [lead('dan-1', 'MB Mail', 'Sales -> S&Y Invalid lead drop'), lead('dan-2', 'MB Mail')] },
+      { id: 'eve', name: 'Eve Evans', email: 'eve.evans@example.com', phone: '', leads: [lead('eve-1', 'MB Mail', 'Sales -> S&Y Invalid lead drop')] },
+      { id: 'kim', name: 'Kim Kent', email: 'kim.kent@example.com', phone: '07700 900135', leads: [lead('kim-1', 'MB Mail'), lead('kim-2', 'Robins & Day Website')] },
+      { id: 'pat', name: 'Pat Other', email: 'pat.other@example.com', phone: '07700 900133', leads: [lead('pat-1', 'MB Mail')] }
     ]
   }, {
-    // Queue by Agent spells the name its own way; Dan is on both lists.
-    _slaAgentQueueSnapshot: { scannedAt: new Date().toISOString(), agents: [{ agentName: 'One Agent', queue: [{ email: 'dan.davis@example.com', phone: '07700900131' }, { email: '', phone: '07700 900134' }], doneIds: [] }] },
     _workToolsAssignedLeads: { byPage: {
       sla: { leads: [
-        { key: 'k1', name: 'Dan Davis', phone: '07700900131', email: 'dan.davis@example.com', campaign: 'DS - Enquiry - New', agent: 'Agent One' },
-        { key: 'k3', name: 'Pat Other', phone: '07700900133', email: 'pat.other@example.com', campaign: 'Vauxhall - Enquiry - New', agent: 'Agent Two' }
+        { key: 'k1', name: 'Dan Davis', phone: '07700900131', email: 'dan.davis@example.com', source: 'MB Mail', agent: '' },
+        { key: 'k3', name: 'Pat Other', phone: '07700900133', email: 'pat.other@example.com', source: 'MB Mail', agent: 'Agent Two' },
+        { key: 'k4', name: 'Zed Nobody', phone: '07700900139', email: '', source: 'MB Mail', agent: '' },
+        { key: 'k5', name: 'Kim Kent', phone: '07700900135', email: 'kim.kent@example.com', source: 'MB Mail', agent: '' }
       ] },
-      pending: { leads: [{ key: 'k2', name: 'Eve Evans', phone: '', email: 'eve.evans@example.com', campaign: 'Vauxhall - Email Only', agent: 'Agent One' }] }
+      pending: { leads: [{ key: 'k2', name: 'Eve Evans', phone: '', email: 'eve.evans@example.com', source: 'MB Mail', agent: '' }] }
     } },
-    _leadResetSettings: { reviewBeforeFinish: false }
+    _leadResetSettings: { reviewBeforeFinish: true }
   });
   await page.click('#_leadResetPanel [data-action=view][data-view=cl]');
-  const asked = await shadowText(page, '.close-all');
-  check('the Close all tab says what it read from SLA Manager', /SLA Manager lists: saved \d\d:\d\d, 3 assigned \(Agent One 2, Agent Two 1\)\.\s*Queue by Agent: read \d\d:\d\d, 2 still to do \(One Agent 2\)\./.test(asked || ''), asked);
-  check('Close all asks whose leads first', /Whose assigned leads are to be closed\?\s*Pick your name once/.test(asked || '') && !/One Agent<|>One Agent/.test(await page.evaluate(() => document.querySelector('#_leadResetPanel').shadowRoot.querySelector('.ask-me').innerHTML)), asked);
-  await page.click('#_leadResetPanel [data-action=clMe][data-agent="Agent One"]');
-  check('Agent One has three to close: two from the lists, one only in the queue', /^3\s*leads assigned to Agent One to close/.test(await shadowText(page, '.big-count') || ''), await shadowText(page, '.big-count'));
+  const view = await shadowText(page, '.close-all');
+  check('the tab counts the four unassigned MB Mail leads and says what it read', /^4\s*unassigned MB Mail leads to close/.test(view || '') && /5 MB Mail leads, 1 of them assigned \(left alone\)/.test(view || ''), view);
   await page.click('#_leadResetPanel [data-action=startCloseAll]');
   const confirm = await settle(page);
-  check('asks before closing anything', /3 leads assigned to Agent One will be searched for and closed/.test(confirm.paused || '') && confirm.events.length === 0, confirm);
+  check('asks once before closing anything', /4 unassigned MB Mail leads will be searched for and closed/.test(confirm.paused || '') && confirm.events.length === 0, confirm);
   await carryOn(page);
-  const out = await settle(page, 90000);
+  const out = await settle(page, 110000);
   const ev = out.events;
-  check('status set to Shift Start first, never Available, nothing presented', ev[0] === 'status:Shift Start' && !ev.some((e) => /status:Available|presented:|reject:/.test(e)), ev);
-  check('Dan found by number, Eve (no number) by email', after(ev, 'search:07700900131', 'select:dan') && after(ev, 'search:eve.evans@example.com', 'select:eve'), ev);
   const snap = (id) => out.snapshots.find((x) => x.customer === id) || { leads: [] };
-  const closed = (l) => (l.levels || []).join(' > ') === 'Customer Hub Team > No Opportunity > S&Y Invalid lead drop';
-  check('Dan: both open leads closed as S&Y Invalid lead drop', snap('dan').leads.length === 2 && snap('dan').leads.every(closed), snap('dan'));
-  check('Eve closed too', snap('eve').leads.every(closed) && snap('eve').leads.length === 1, snap('eve'));
-  check('Update Outcomes and next status Shift Start on each', ['dan', 'eve'].every((id) => snap(id).callOutcome === 'Update Outcomes (No Call Made)' && snap(id).next === 'Shift Start'), [snap('dan'), snap('eve')]);
-  check('Ray, only in the queue, found by number and closed', after(ev, 'search:07700900134', 'select:ray') && snap('ray').leads.every(closed), snap('ray'));
-  check('Finished once each, and another agent\'s lead untouched', ev.filter((e) => /^FINISHED/.test(e)).join() === 'FINISHED:dan,FINISHED:eve,FINISHED:ray' && !ev.some((e) => /pat/.test(e)), ev);
-  check('run ended, all closed', !out.running && out.log.some((l) => /All your assigned leads are closed/.test(l)), out.log);
+  const levels = (id, lid) => ((snap(id).leads.find((l) => l.ID === lid) || {}).levels || []).filter(Boolean).join(' > ');
+  check('never stopped (the check before Finished is on, and passed over here), ran to the end', !out.paused && !out.running, out.paused || out.log);
+  check('Shift Start first, nothing presented', ev[0] === 'status:Shift Start' && !ev.some((e) => /status:Available|presented:|reject:/.test(e)), ev);
+  check('Dan: only the open MB Mail lead closed, the closed one left alone', levels('dan', 'dan-2') === 'Customer Hub Team > No Opportunity > S&Y Invalid lead drop' && levels('dan', 'dan-1') === '', snap('dan'));
+  check('Eve: nothing left to close, finished without changing a lead', ev.includes('FINISHED:eve') && levels('eve', 'eve-1') === '', snap('eve'));
+  check('Kim: the MB Mail lead closed, the other source left, and parked as Konnect would not finish', ev.includes('PARK:kim') && !ev.includes('FINISHED:kim'), ev);
+  check('Zed not found and passed over; Pat (assigned) never searched', ev.some((e) => e === 'search:07700900139') && !ev.some((e) => /pat|900133/.test(e)), ev);
+  check('the log tallies it', out.log.some((l) => /Close all: 1 closed, 1 with nothing left to close, 1 not found, 1 parked$/.test(l)), out.log);
   const clDone = ((await stored(page, '_leadResetDeskProgress')) || {}).cl || {};
-  check('progress saved for all three', Object.keys(clDone).length === 3 && clDone.k1 === 'Done' && clDone.k2 === 'Done' && Object.keys(clDone).some((k) => /^q/.test(k)), clDone);
+  check('progress saved per lead', JSON.stringify(clDone) === JSON.stringify({ k1: 'Closed', k4: 'Not found', k5: 'Parked', k2: 'Nothing to close' }), clDone);
   check('no page errors', errors.length === 0, errors);
   await context.close();
 }

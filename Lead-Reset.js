@@ -249,8 +249,8 @@ return typeof lead.fields.HasPartExchange === 'boolean' ? lead.fields.HasPartExc
 const EMAIL_ONLY_ASSIGNED_KEY = '_workToolsEmailOnlyAssigned';
 // TEMPORARY: the assigned leads SLA Manager sees, for Close all.
 const ASSIGNED_LEADS_KEY = '_workToolsAssignedLeads';
-// SLA Manager's Queue by Agent snapshot: each agent's queue rows.
-const AGENT_QUEUE_SNAPSHOT_KEY = '_slaAgentQueueSnapshot';
+// The source of the leads Close all closes.
+const CLOSE_ALL_SOURCE = 'MB Mail';
 const DESK_PROGRESS_KEY = '_leadResetDeskProgress';
 // What the agent decided on each lead in the three runs (done, skipped or
 // stopped, and why), for SLA Manager's "Copy review decisions".
@@ -728,12 +728,8 @@ check('close all: the S&Y option is found in either wording', [optionWithWords([
 const rowsFound = [{ name: 'Dan Davis', phone: '07700900111', email: 'dan@example.com' }, { name: 'Dee Davis', phone: '07700900111', email: 'dee@example.com' }, { name: 'Eve Evans', phone: '07700900222', email: '' }];
 check('close all: the search row by number, the name splitting a shared number, else email', [chooseCustomerRow(rowsFound, { name: 'Eve Evans', phone: '07700 900222' }), chooseCustomerRow(rowsFound, { name: 'Dee Davis', phone: '07700900111' }), chooseCustomerRow(rowsFound, { name: 'Dan Davis', phone: '', email: 'DAN@example.com' })], [2, 1, 0]);
 check('close all: a name search takes only a matching name, once', [chooseCustomerRow(rowsFound.slice(2), { name: 'Mr Eve Evans' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Fay Fox' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Eve Evans' }, false)], [0, -1, -1]);
-check('close all: open leads, and ones Konnect has not completed', closableLeads([{ OutcomeFullHierarchy: 'None' }, { OutcomeFullHierarchy: 'Sales -> ART -> Appointment -> Test Drive', SalesLead: { IsCompleted: false } }, { OutcomeFullHierarchy: 'Sales -> Max Attempts Reached' }, { OutcomeFullHierarchy: 'Sales -> Sold', SalesLead: { IsCompleted: true } }]).length, 2);
-check('close all: a queue row fingerprint is the one SLA Manager gives', queueItemId('a1@example.com', '07700 900171'), '1bdmcjk');
-const snapQ = { agents: [{ agentName: 'Agent Alpha', queue: [{ email: 'a1@example.com', phone: '07700900171' }, { email: '', phone: '07700900172' }, { email: '', phone: '' }], doneIds: [queueItemId('', '07700900172')] }, { agentName: 'Agent Bravo', queue: [{ email: 'b1@example.com', phone: '' }] }] };
-check('close all: queue rows still to do, with no empty or done ones', queuedLeadsFrom(snapQ).map((l) => [l.agent, l.name, l.phone]), [['Agent Alpha', 'a1@example.com', '07700900171'], ['Agent Bravo', 'b1@example.com', '']]);
-check('close all: one name per agent however it is spelt', distinctAgents(['Agent Alpha', 'Alpha Agent', 'Agent Bravo', '']), ['Agent Alpha', 'Agent Bravo']);
-check('close all: the lists first, then queue rows not already among them', mergeCloseAll([{ name: 'Ann Able', phone: '07700900171', email: '', agent: 'Agent Alpha' }], queuedLeadsFrom(snapQ).concat([{ name: 'x@example.com', phone: '', email: 'x@example.com', agent: 'Alpha Agent' }]), 'Agent Alpha').map((l) => l.name), ['Ann Able', 'x@example.com']);
+check('close all: only open MB Mail leads on the customer', closableLeads([{ OutcomeFullHierarchy: 'None', SalesLead: { SourceName: 'MB Mail' } }, { OutcomeFullHierarchy: 'Sales -> S&Y Invalid lead drop', SalesLead: { SourceName: 'MB Mail', IsCompleted: false } }, { OutcomeFullHierarchy: 'None', SalesLead: { SourceName: 'Robins & Day Website' } }]).length, 1);
+check('close all: only unassigned MB Mail leads', closeAllFrom([{ name: 'A', source: 'MB Mail', agent: '' }, { name: 'B', source: 'mb  mail', agent: '' }, { name: 'C', source: 'MB Mail', agent: 'Agent One' }, { name: 'D', source: 'Website', agent: '' }]).map((l) => l.name), ['A', 'B']);
 check('any name read from the lead counts', matchEmailOnly(assigned, { name: 'Agent Person', names: ['Eve Evans'], emails: [] }), assigned[1]);
 check('shorthand goes on a line of its own', [shorthandInsertion('', 'cad'), shorthandInsertion('Notes', 'cad'), shorthandInsertion('Notes ', 'cad'), shorthandInsertion('Notes\n', 'eo')], ['cad', '\ncad', '\ncad', 'eo']);
 const split = splitMine([{ name: 'Ann Able', email: 'ann.able@example.com', agent: '' }, { name: 'Bo Baker', email: 'bo.baker@example.com', agent: 'Agent One' }, { name: 'Cy Cole', email: 'cy.cole@example.com', agent: 'Agent Two' }], [{ name: 'Ann Able', email: 'ann.able@example.com' }], 'Agent One');
@@ -874,7 +870,7 @@ else localStorage.removeItem(DESK_DECISIONS_KEY);
 
 function loadSettings() {
 const s = readJson(SETTINGS_KEY) || {};
-return { reviewBeforePark: s.reviewBeforePark !== false, reviewBeforeFinish: s.reviewBeforeFinish !== false, emailOnlyAgent: s.emailOnlyAgent || '', closeAllAgent: s.closeAllAgent || '', stayAvailable: s.stayAvailable !== false };
+return { reviewBeforePark: s.reviewBeforePark !== false, reviewBeforeFinish: s.reviewBeforeFinish !== false, emailOnlyAgent: s.emailOnlyAgent || '', stayAvailable: s.stayAvailable !== false };
 }
 
 // ===================================================================
@@ -1027,7 +1023,7 @@ return String((lead && (lead.ID || lead.ActivityGuid)) || activity.ID || '');
 
 // The customer's leads once Konnect has finished drawing them.
 function settledLeads() {
-return settledList(liveActivities, (list) => list.map(({ activity }) => activityKey(activity)).join(','), 12000, 600);
+return settledList(liveActivities, (list) => list.map(({ activity }) => activityKey(activity)).join(','), 12000, 400);
 }
 
 function statusButton() {
@@ -1149,18 +1145,19 @@ setFieldValue(input, term);
 await sleep(100);
 button.click();
 const started = Date.now();
-// New rows, or the same rows still there after a while (same answer).
+// New rows, or the same rows still there after a while (same answer, or
+// none found).
 await waitFor(() => {
 const now = readSearchRows().rows.map((r) => r.tr.textContent).join('|');
-return (now && now !== before) || Date.now() - started > 10000;
-}, 30000, 400);
+return (now && now !== before) || Date.now() - started > 4000;
+}, 30000, 150);
 let last = '';
 await waitFor(() => {
 const now = readSearchRows().rows.map((r) => r.tr.textContent).join('|');
 const stable = now === last;
 last = now;
 return stable;
-}, 5000, 800);
+}, 5000, 300);
 return readSearchRows().rows;
 }
 
@@ -1644,7 +1641,7 @@ return true;
 async function chooseCallOutcome(text) {
 const select = visibleFirst(document.querySelectorAll('select[ng-model="selected.CallOutcome"]'));
 if (!select || !chooseByText(select, text)) throw new NeedsYou(`Set the call outcome to "${text}" yourself.`);
-await sleep(200);
+await sleep(100);
 return `Call outcome: ${text}`;
 }
 
@@ -1682,7 +1679,7 @@ await sleep(150);
 }
 }
 const stayed = () => outcomeLevelSelects(activity).slice(0, path.length).map(selectedText).map(normalise).join('|') === picked.map(normalise).join('|');
-await sleep(300);
+await sleep(150);
 if (!stayed() && !await waitFor(stayed, 1500)) throw new NeedsYou(`The lead outcome did not stay as ${path.join(' > ')}. Set it yourself.`);
 return `Lead outcome: ${path.join(' > ')}`;
 }
@@ -1996,7 +1993,7 @@ const button = byClick(document, 'rejectCall');
 if (!button) throw new NeedsYou('Press Reject yourself so the lead opens without dialling.', { carryOnLabel: 'Done, carry on', onConfirm: () => {} });
 button.click();
 if (!await waitFor(onCallPage, 20000)) throw new NeedsYou('The lead did not open after Reject. Open it yourself.', { carryOnLabel: 'Done, carry on', onConfirm: () => {} });
-await sleep(1000);
+await sleep(400);
 return 'Rejected, so the lead opened without dialling';
 }
 
@@ -2694,12 +2691,17 @@ endRun();
 const runEmailOnly = () => runPresenting('eo');
 const runSendThrough = () => runPresenting('st');
 
-// TEMPORARY: Close all closes down the leads assigned to the owner, from
-// the list SLA Manager shares: each is searched for under New Manual
-// Outbound Call (no waiting for it to present), every open lead on it set
-// to the S&Y lead drop outcome, then Finished on Shift Start. Remove once
-// that queue is clear.
+// TEMPORARY: Close all closes down the MB Mail leads on SLA Manager's lists
+// without anyone being assigned them (an assigned lead would keep coming
+// back to that agent). Each is searched for under New Manual Outbound Call
+// from Shift Start, its open MB Mail leads set to the S&Y lead drop
+// outcome, then Finished. Nothing stops it: a lead not found, or with
+// nothing left to close, is noted and passed over. Remove once done.
 const CLOSE_ALL_OUTCOME_PATH = ['Customer Hub Team', 'No Opportunity', 'S&Y Lead Drop'];
+
+function isCloseAllSource(source) {
+return normalise(source).replace(/\s+/g, '') === normalise(CLOSE_ALL_SOURCE).replace(/\s+/g, '');
+}
 
 // Pure. The option holding every word wanted, so "S&Y Lead Drop" finds
 // "S&Y Invalid lead drop" too. Only one may match.
@@ -2711,77 +2713,25 @@ const hits = texts.map((t, i) => (words.every((w) => normalise(t).split(' ').inc
 return hits.length === 1 ? hits[0] : -1;
 }
 
-// The assigned leads SLA Manager last saw on each of its lists, once each.
-function assignedLeadsSaved() {
+// The leads SLA Manager last shared from each of its lists, once each.
+function sharedLeadsSaved() {
 const saved = readJson(ASSIGNED_LEADS_KEY);
 if (!saved || !isFresh(saved.savedAt) || !saved.byPage) return [];
 const byKey = new Map();
 Object.values(saved.byPage).forEach((page) => (page && Array.isArray(page.leads) ? page.leads : []).forEach((l) => {
 const key = l.key || `${normalise(l.name)}|${digitsOf(l.phone)}|${normalise(l.email)}`;
-if (l.agent && !byKey.has(key)) byKey.set(key, { ...l, key });
+if (!byKey.has(key)) byKey.set(key, { ...l, key });
 }));
 return Array.from(byKey.values());
 }
 
-// Pure. The same fingerprint SLA Manager gives a queue row, so the rows
-// it saw as done are left out.
-function queueItemId(email, phone) {
-const text = `${String(email || '').toLowerCase().trim()}|${String(phone || '').replace(/\D/g, '').slice(-10)}`;
-if (text === '|') return '';
-let hash = 5381;
-for (let i = 0; i < text.length; i++) hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
-return hash.toString(36);
-}
-
-// Pure. Each agent's queue rows still to do, from SLA Manager's Queue by
-// Agent snapshot. A row has an email and a number but no name.
-function queuedLeadsFrom(snapshot) {
-if (!snapshot || !Array.isArray(snapshot.agents)) return [];
-return snapshot.agents.flatMap((a) => {
-const done = new Set(a.doneIds || []);
-return (Array.isArray(a.queue) ? a.queue : []).filter((q) => queueItemId(q.email, q.phone) && !done.has(queueItemId(q.email, q.phone))).map((q) => ({
-key: `q${queueItemId(q.email, q.phone)}`, name: String(q.email || q.phone || '').trim(), phone: String(q.phone || '').replace(/\s+/g, ''), email: String(q.email || '').trim(), campaign: '', agent: a.agentName, fromQueue: true
-}));
-});
-}
-
-function queuedLeadsSaved() {
-const raw = readJson(AGENT_QUEUE_SNAPSHOT_KEY);
-return raw && isFresh(raw.scannedAt) ? queuedLeadsFrom(raw) : [];
-}
-
-// Pure. One name per agent, however each list spells it.
-function distinctAgents(names) {
-const out = [];
-names.filter(Boolean).forEach((n) => { if (!out.some((o) => o === n || namesMatch(o, n))) out.push(n); });
-return out.sort();
-}
-
-// Pure. An agent's leads from SLA Manager's lists, then the queue rows that
-// are not already among them (by number or email).
-function mergeCloseAll(assigned, queued, me) {
-const mine = (list) => list.filter((l) => l.agent === me || namesMatch(l.agent, me));
-const listed = mine(assigned);
-const same = (a, b) => (digitsOf(a.phone).length >= 10 && digitsOf(a.phone) === digitsOf(b.phone)) || (!!normalise(a.email) && normalise(a.email) === normalise(b.email));
-return listed.concat(mine(queued).filter((q) => !listed.some((l) => same(l, q))));
-}
-
-function closeAllAgents() {
-return distinctAgents(assignedLeadsSaved().map((l) => l.agent).concat(queuedLeadsSaved().map((l) => l.agent)));
-}
-
-// Whose leads to close: the name picked, else the Email Only name.
-function closeAllMe() {
-const agents = closeAllAgents();
-const chosen = loadSettings().closeAllAgent;
-if (agents.includes(chosen)) return chosen;
-const eo = emailOnlyMe();
-return agents.find((a) => eo && (a === eo || namesMatch(a, eo))) || '';
+// Pure. The leads to close: MB Mail ones that nobody is assigned.
+function closeAllFrom(leads) {
+return leads.filter((l) => isCloseAllSource(l.source) && !l.agent);
 }
 
 function closeAllLeads() {
-const me = closeAllMe();
-return me ? mergeCloseAll(assignedLeadsSaved(), queuedLeadsSaved(), me) : [];
+return closeAllFrom(sharedLeadsSaved());
 }
 
 // Pure. The search row that is the lead, as an index, or -1: by number,
@@ -2800,10 +2750,9 @@ if (named.length === 1) return rows.indexOf(named[0]);
 return -1;
 }
 
-// From Shift Start: New Manual Outbound Call, a search by number, else
-// email, else name, then Select (which opens it without dialling).
-async function searchAndOpenAssigned(ctx, lead) {
-if (onCallPage()) return 'Customer already open';
+// From the search page: a search by number, else email, else name, then
+// Select (which opens it without dialling). false when not found.
+async function searchAndOpenForClose(lead) {
 if (!isVisible(document.getElementById('btnSearchCustomers'))) {
 await waitFor(onIdlePage, 15000);
 await openManualOutbound();
@@ -2817,58 +2766,94 @@ const row = rows[index];
 (row.confirm || row.tr).click();
 if (!await waitFor(onCallPage, 20000)) throw new NeedsYou('The customer did not open. Press Select on the right customer yourself.', { carryOnLabel: 'Done, carry on' });
 await settledLeads();
-return `Customer opened (found by ${byName ? 'name' : term === lead.email ? 'email' : 'number'})`;
+return true;
 }
-throw new NeedsYou(`${lead.name} was not found clearly${lead.phone ? ' by ' + lead.phone : ''}${lead.email ? ' or ' + lead.email : ''}. Search and press Select yourself, or skip this one.`, { carryOnLabel: 'Opened it, carry on' });
+return false;
 }
 
-// The leads Konnect still has open on this customer. A lead it has not
-// completed counts even when an outcome was set on it earlier.
+// Pure. The leads on the customer to close: open, and from MB Mail. Leads
+// already closed, and other sources, are left alone.
 function closableLeads(activities) {
-return activities.filter((a) => isOpenLead(a) || (a.SalesLead && a.SalesLead.IsCompleted === false));
+return activities.filter((a) => isOpenLead(a) && isCloseAllSource(a.SalesLead && a.SalesLead.SourceName));
 }
 
-// Every open lead on the customer gets the closing outcome, one tab at a time.
-async function closeEveryOpenLead(ctx) {
+// The open MB Mail leads get the closing outcome, one tab at a time.
+async function closeOpenMbLeads(ctx) {
 const open = closableLeads((await settledLeads()).map(({ activity }) => activity));
-if (!open.length) throw new NeedsYou('No open lead was found on this customer. Close it yourself and skip it.', { noCarry: true });
+ctx.closed = open.length;
 for (const activity of open) {
 ctx.activity = activity;
 if (!await bringLeadIntoView(activity)) throw new NeedsYou(`Open the ${activity.CampaignName || 'next lead\'s'} tab yourself, then carry on.`, { carryOnLabel: 'Done, carry on', onConfirm: () => {} });
 await setLeadOutcome(activity, CLOSE_ALL_OUTCOME_PATH, optionWithWords);
 }
-return `${open.length} open lead${open.length === 1 ? '' : 's'} set to ${CLOSE_ALL_OUTCOME_PATH.join(' > ')}`;
+return open.length ? `${open.length} MB Mail lead${open.length === 1 ? '' : 's'} set to ${CLOSE_ALL_OUTCOME_PATH.join(' > ')}` : 'No open MB Mail lead left on this customer';
+}
+
+// Finished, or Park It when Konnect will not finish the call (another
+// open lead on the customer still needs an outcome).
+async function finishOrPark(ctx) {
+if (!onCallPage()) return 'Already finished';
+const finished = byText(document, 'button[ng-click^="completeCall(false"]', /^finished$/i)[0];
+if (finished) {
+finished.click();
+if (await waitFor(() => !onCallPage(), 8000)) return 'Finished';
+}
+const park = byText(document, 'button[ng-click^="completeCall(true"]', /^park it$/i)[0];
+if (!park) throw new NeedsYou('The call did not finish. Finish or park it yourself.');
+park.click();
+if (!await waitFor(() => !onCallPage(), 15000)) throw new NeedsYou('The call did not finish or park. Finish or park it yourself.');
+ctx.parked = true;
+return 'Parked: Konnect would not finish it, as another lead on the customer is open';
 }
 
 const CLOSE_ALL_RUN = [
-{ label: 'Search for the customer and press Select', run: searchAndOpenAssigned },
 { label: 'Call outcome: Update Outcomes', run: () => chooseCallOutcome(OUTCOME_UPDATE_ONLY) },
-{ label: 'Lead outcome on every open lead: Customer Hub Team > No Opportunity > S&Y Lead Drop', run: closeEveryOpenLead },
+{ label: 'Lead outcome on each open MB Mail lead: Customer Hub Team > No Opportunity > S&Y Lead Drop', run: closeOpenMbLeads },
 { label: 'Next status: Shift Start', run: () => setNextStatus(STATUS_WHILE_RESETTING) },
-{ label: 'Check before Finished', run: reviewBeforeFinish },
-{ label: 'Press Finished', run: pressFinished }
+{ label: 'Press Finished', run: finishOrPark }
 ];
 
 async function runCloseAll() {
 if (state.running) return;
-const run = 'cl';
-beginRun(run);
+beginRun('cl');
 try {
 const settings = loadSettings();
 const progress = loadDeskProgress();
 const left = () => closeAllLeads().filter((l) => !progress.cl[l.key]);
+const tally = { closed: 0, nothing: 0, notFound: 0, parked: 0 };
 state.deskCount = { done: 0, total: left().length };
-if (!left().length) { addLog('No assigned leads left to close'); return; }
-if (!await askToCarryOn(`${left().length} lead${left().length === 1 ? '' : 's'} assigned to ${closeAllMe()} will be searched for and closed as ${CLOSE_ALL_OUTCOME_PATH.join(' > ')}, every open lead on each customer, then Finished.`, 'Close them all')) return;
+if (!left().length) { addLog('No MB Mail leads left to close'); return; }
+if (!await askToCarryOn(`${left().length} unassigned MB Mail lead${left().length === 1 ? '' : 's'} will be searched for and closed as ${CLOSE_ALL_OUTCOME_PATH.join(' > ')}, then Finished, without stopping.`, 'Close them all')) return;
 if (onPresentPage()) { if (!await askToCarryOn('A lead is presenting. Deal with it yourself first, then carry on.', 'Done, carry on')) return; }
 if (!onCallPage() && !await outsideLead(ensureShiftStart, false)) return;
 while (left().length && !state.stopRequested) {
 const lead = left()[0];
 state.deskLead = lead;
 state.ctx = { log: addLog, settings };
-addLog(`Started ${lead.name}`);
-const outcome = await runLeadSteps(lead, CLOSE_ALL_RUN);
+render();
+let outcome;
+let found = onCallPage();
+if (!found) {
+try {
+found = await searchAndOpenForClose(lead);
+} catch (error) {
+if (halted || error instanceof Halted) return;
+if (!(error instanceof NeedsYou) || !await askToCarryOn(error.message, error.carryOnLabel || 'Done, carry on')) break;
+found = onCallPage();
+}
+}
+if (!found) {
+outcome = 'Not found';
+tally.notFound++;
+} else {
+outcome = await runLeadSteps(lead, CLOSE_ALL_RUN);
 if (!outcome) break;
+if (outcome === 'Done') {
+if (state.ctx.parked) { outcome = 'Parked'; tally.parked++; }
+else if (state.ctx.closed) { outcome = 'Closed'; tally.closed++; }
+else { outcome = 'Nothing to close'; tally.nothing++; }
+}
+}
 progress.cl[lead.key] = outcome;
 saveDeskProgress(progress);
 state.deskCount.done++;
@@ -2876,7 +2861,7 @@ addLog(`${outcome}: ${lead.name}`);
 if (outcome === 'Skipped' && onCallPage() && !await askToCarryOn(skippedMessage('the next one can be searched for'), 'Done, carry on')) break;
 state.ctx = null;
 }
-if (!state.stopRequested && !left().length) addLog('All your assigned leads are closed');
+addLog(`Close all: ${tally.closed} closed, ${tally.nothing} with nothing left to close, ${tally.notFound} not found, ${tally.parked} parked`);
 } catch (error) {
 logRunError(error);
 } finally {
@@ -3309,42 +3294,32 @@ ${left ? startButton('startEo', 'Start') : '<div class="muted small">All done.</
 }
 
 // What Close all could read from SLA Manager, so an empty list says why.
-// Agent names and counts only, no customer details.
-function closeAllSources() {
-const time = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '?' : d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
-const byAgent = (leads) => distinctAgents(leads.map((l) => l.agent)).map((a) => `${a} ${leads.filter((l) => l.agent === a || namesMatch(l.agent, a)).length}`).join(', ');
-const a = readJson(ASSIGNED_LEADS_KEY);
-const q = readJson(AGENT_QUEUE_SNAPSHOT_KEY);
-const listed = assignedLeadsSaved();
-const queued = queuedLeadsSaved();
-return [
-!a ? 'SLA Manager lists: nothing saved yet (click Work Tools on Konnect Manager).' : !isFresh(a.savedAt) ? `SLA Manager lists: saved ${time(a.savedAt)}, too old.` : `SLA Manager lists: saved ${time(a.savedAt)}, ${listed.length} assigned${listed.length ? ` (${byAgent(listed)})` : ''}.`,
-!q ? 'Queue by Agent: not read (press Queue in SLA Manager).' : !isFresh(q.scannedAt) ? `Queue by Agent: read ${time(q.scannedAt)}, too old.` : `Queue by Agent: read ${time(q.scannedAt)}, ${queued.length} still to do${queued.length ? ` (${byAgent(queued)})` : ''}.`
-];
+function closeAllSourceLine() {
+const saved = readJson(ASSIGNED_LEADS_KEY);
+if (!saved) return 'SLA Manager has shared nothing yet: click Work Tools on Konnect Manager.';
+const d = new Date(saved.savedAt);
+const at = Number.isNaN(d.getTime()) ? '?' : d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+if (!isFresh(saved.savedAt)) return `SLA Manager's lists were shared at ${at}, too long ago.`;
+const mb = sharedLeadsSaved().filter((l) => isCloseAllSource(l.source));
+const assigned = mb.filter((l) => l.agent).length;
+return `From SLA Manager's lists at ${at}: ${mb.length} MB Mail lead${mb.length === 1 ? '' : 's'}${assigned ? `, ${assigned} of them assigned (left alone)` : ''}.`;
 }
 
 // TEMPORARY: the Close all tab.
 function renderCloseAllView() {
-const agents = closeAllAgents();
-const sources = `<div class="muted small sources">${closeAllSources().map(escapeHtml).join('<br>')}</div>`;
-if (!agents.length) {
-return [`<div class="card col empty close-all"><strong>No assigned leads found yet</strong><div class="muted small">On Konnect Manager, click Work Tools so SLA Manager shares the assigned leads on its lists, and press Queue in SLA Manager so it reads Queue by Agent.</div>${sources}</div>`];
-}
-const me = closeAllMe();
-if (!me) {
-return [`<div class="card col ask-me close-all"><strong>Whose assigned leads are to be closed?</strong><div class="muted small">Pick your name once. It is remembered.</div>${agents.map((a) => `<button type="button" class="btn sec wide" data-action="clMe" data-agent="${escapeHtml(a)}">${escapeHtml(a)}</button>`).join('')}${sources}</div>`];
-}
 const leads = closeAllLeads();
 const done = loadDeskProgress().cl;
 const left = leads.filter((l) => !done[l.key]).length;
-const names = leads.map((l) => `<div class="small">${escapeHtml(l.name)}${done[l.key] ? ` <span class="muted">(${escapeHtml(done[l.key])})</span>` : ''}</div>`).join('');
+const source = `<div class="muted small sources">${escapeHtml(closeAllSourceLine())}</div>`;
+const outcomes = {};
+leads.forEach((l) => { if (done[l.key]) outcomes[done[l.key]] = (outcomes[done[l.key]] || 0) + 1; });
+const doneLine = Object.keys(outcomes).length ? `<div class="small">${Object.entries(outcomes).map(([k, n]) => `${escapeHtml(k)}: ${n}`).join(' · ')}</div>` : '';
 return [`<div class="card col close-all">
-<div class="big-count"><strong>${left}</strong><span>lead${left === 1 ? '' : 's'} assigned to ${escapeHtml(me)} to close</span></div>
-<div class="muted small">Temporary. From Shift Start, each one is searched for under New Manual Outbound Call by its number (else email, else name) and opened with Select, so it does not dial. Then Update Outcomes, every open lead on the customer set to ${escapeHtml(CLOSE_ALL_OUTCOME_PATH.join(' > '))}, next status Shift Start, and Finished.</div>
+<div class="big-count"><strong>${left}</strong><span>unassigned MB Mail lead${left === 1 ? '' : 's'} to close</span></div>
+<div class="muted small">Temporary. Nobody is assigned them. From Shift Start, each is searched for under New Manual Outbound Call by its number (else email, else name) and opened with Select, so it does not dial. Then Update Outcomes, each open MB Mail lead on the customer set to ${escapeHtml(CLOSE_ALL_OUTCOME_PATH.join(' > '))}, next status Shift Start, and Finished. Leads already closed and other sources are left alone. It does not stop: one it cannot find is noted and passed over.</div>
 ${left ? startButton('startCloseAll', 'Close all') : '<div class="muted small">All done.</div>'}
-<button type="button" class="btn sec small" data-action="clMe" data-agent="">Not ${escapeHtml(me)}? Change</button>
-${names ? `<div class="col">${names}</div>` : ''}
-${sources}
+${doneLine}
+${source}
 </div>`];
 }
 
@@ -4217,8 +4192,6 @@ return;
 // Everything below starts or changes something, so it waits for any run
 // to end.
 if (state.running || state.checking) return;
-if (action === 'clMe') { saveSetting('closeAllAgent', target.getAttribute('data-agent') || ''); render(); return; }
-if (action === 'closeAllView') { ui.view = 'cl'; ui.howOpen = false; closeMenu(false); render(); return; }
 if (action === 'iAm') { saveSetting('emailOnlyAgent', target.getAttribute('data-agent') || ''); render(); return; }
 if (action === 'changeMe') { saveSetting('emailOnlyAgent', ''); ui.view = ui.view === 'st' && sendThroughSaved().length ? 'st' : 'eo'; ui.howOpen = false; render(); return; }
 if (action === 'stayAvailable') { saveSetting('stayAvailable', !loadSettings().stayAvailable); render(); return; }

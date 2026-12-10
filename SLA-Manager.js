@@ -3258,14 +3258,15 @@ return { name: r.lead.name, email, phone, campaign: r.lead.campaign || '', agent
 }).filter((e) => e.email && !e.phone).map(({ phone, ...e }) => e);
 }
 
-// TEMPORARY: every assigned lead each list shows, with the agent and the
-// lead's number and email, so Lead Re setup's Close all can search for the
-// owner's own. Kept per list, as each is read on its own.
+// TEMPORARY: the MB Mail leads each list shows, with the lead's number,
+// email and whoever is assigned it, so Lead Re setup's Close all can close
+// them without anyone being assigned them. Kept per list, as each is read
+// on its own.
 const ASSIGNED_LEADS_KEY = '_workToolsAssignedLeads';
 
 function assignedLeadsFrom(customers) {
-return (customers || []).filter((c) => c && c.assigned && c.agentName).map((c) => ({
-key: c.key || '', name: c.name || '', phone: String(c.phone || c.mobile || c.landline || '').replace(/\s+/g, ''), email: String(c.email || '').trim(), campaign: c.campaign || '', agent: c.agentName
+return (customers || []).filter((c) => c && /^mb\s*mail$/i.test(String(c.source || '').trim())).map((c) => ({
+key: c.key || '', name: c.name || '', phone: String(c.phone || c.mobile || c.landline || '').replace(/\s+/g, ''), email: String(c.email || '').trim(), campaign: c.campaign || '', source: c.source, agent: c.assigned && c.agentName ? c.agentName : ''
 }));
 }
 
@@ -3458,7 +3459,6 @@ check('an agent only the queue knows still has a row', team('Agent Zulu'), { nam
 check('only Pending leads: no tiers', teamTodayRows([], fairShareTally([entry('Agent Echo'), entry('Agent Echo')]), null)[0].assigned, '2');
 const merged = mergeQueueDone({ savedAt: 'then', agents: { 'agent alpha': { name: 'Agent Alpha', ids: ['a'] } } }, [{ agentName: 'Agent  Alpha', doneIds: ['a', 'b', ''] }, { agentName: 'Agent Bravo', doneIds: [] }], 'now');
 check('a done row read twice counts once, a row with no contact is not counted, and an agent with none done still has an entry', [merged.savedAt, merged.agents['agent alpha'].ids, merged.agents['agent bravo'].ids], ['then', ['a', 'b'], []]);
-check('the fingerprint Lead Re setup also gives a queue row', queueItemId('a1@example.com', '07700 900171'), '1bdmcjk');
 check('the fingerprint is the same however the contact is written, and empty for none', [queueItemId('Pat@Example.com ', '07700 900123') === queueItemId('pat@example.com', '+447700900123'), queueItemId('', ''), queueItemId('pat@example.com', '') !== queueItemId('sam@example.com', '')], [true, '', true]);
 const qa = [{ agentName: 'Alpha Agent' }, { agentName: 'Agent Bravo (Customer Hub)' }, { agentName: "Charlie O'Agent" }, { agentName: 'Delta Agent' }, { agentName: 'Delta Agentson' }];
 check('a queue name is matched in another order, with an extra word, or punctuation', ['Agent Alpha', 'agent  bravo', 'Charlie OAgent', 'Charlie O Agent'].map((n) => (queueEntryForAgent(n, qa) || {}).agentName || ''), ['Alpha Agent', 'Agent Bravo (Customer Hub)', '', "Charlie O'Agent"]);
@@ -5800,8 +5800,8 @@ const eoAssigned = emailOnlyAssignmentsFrom([
 if (JSON.stringify(eoAssigned.map((e) => e.email)) !== JSON.stringify(['dan@example.com', 'eve@example.com'])) failures.push(`Expected only assigned Email Only leads to be recorded, got ${JSON.stringify(eoAssigned)}`);
 const eoUnread = emailOnlyAssignmentsFrom([{ ok: true, lead: { key: 'k5', name: 'Hal Hughes', campaign: 'X' }, agent: { name: 'Agent A' } }], new Map([['k5', { email: 'hal@example.com', phone: '', detailsRead: false }]]));
 if (eoUnread.length !== 0) failures.push('Expected a lead whose details could not be read never to be recorded as Email Only');
-const sharedAssigned = assignedLeadsFrom([{ key: 'k6', name: 'Ann Able', mobile: '07700 900161', email: 'ann@example.com', campaign: 'X', assigned: true, agentName: 'Agent A' }, { key: 'k7', name: 'Bo Baker', assigned: false, agentName: null }, { key: 'k8', name: 'Cy Cole', landline: '01632 960001', assigned: true, agentName: 'Agent B' }]);
-if (JSON.stringify(sharedAssigned) !== JSON.stringify([{ key: 'k6', name: 'Ann Able', phone: '07700900161', email: 'ann@example.com', campaign: 'X', agent: 'Agent A' }, { key: 'k8', name: 'Cy Cole', phone: '01632960001', email: '', campaign: '', agent: 'Agent B' }])) failures.push('Expected only assigned leads to be shared for Close all, with their number, email and agent');
+const sharedAssigned = assignedLeadsFrom([{ key: 'k6', name: 'Ann Able', mobile: '07700 900161', email: 'ann@example.com', campaign: 'X', source: 'MB Mail', assigned: true, agentName: 'Agent A' }, { key: 'k7', name: 'Bo Baker', source: 'Website', assigned: false, agentName: null }, { key: 'k8', name: 'Cy Cole', landline: '01632 960001', source: 'MB Mail', assigned: false, agentName: null }]);
+if (JSON.stringify(sharedAssigned) !== JSON.stringify([{ key: 'k6', name: 'Ann Able', phone: '07700900161', email: 'ann@example.com', campaign: 'X', source: 'MB Mail', agent: 'Agent A' }, { key: 'k8', name: 'Cy Cole', phone: '01632960001', email: '', campaign: '', source: 'MB Mail', agent: '' }])) failures.push('Expected only MB Mail leads to be shared for Close all, with their number, email and any agent');
 if (!nameAppearsIn('Mr Alex Sample', 'Name ALEX  SAMPLE') || nameAppearsIn('Mr Alex Sample', 'Sam Buyer') || nameAppearsIn('', 'anything')) failures.push('Expected the pop-up name check to match on the name words, title dropped');
 const first = parseLeadCheckerImportTsv(sampleTsv).rows;
 const second = [
