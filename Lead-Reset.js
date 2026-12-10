@@ -14,7 +14,7 @@
 
 // One copy per page. A second click of the bookmark shows the panel that is
 // already there: a second copy would share the page but not the paused run,
-// so its buttons would do nothing. A newer version only takes over when no
+// so its buttons would do nothing. A fresh copy only takes over when no
 // run is going.
 const INSTANCE_KEY = '_leadResetInstance';
 const earlier = window[INSTANCE_KEY];
@@ -4352,8 +4352,9 @@ return true;
 }
 
 // What a second click of the bookmark reaches: it shows this panel again
-// and puts the keyboard on it. replaceable: a newer version may take over,
-// which is only so when no run is going.
+// and puts the keyboard on it. replaceable: a freshly fetched copy takes
+// over whenever no run is going, so a release is picked up on the next
+// click without waiting for this copy to notice it.
 const instance = {
 show() {
 if (!ui) return;
@@ -4362,7 +4363,7 @@ render();
 const first = ui.root.querySelector('.body [data-action]') || ui.root.querySelector('[data-action="close"]');
 if (first && !state.paused) first.focus({ preventScroll: true });
 },
-replaceable: () => !ui || (!state.running && !!(versionState && versionState.newer)),
+replaceable: () => !ui || !state.running,
 unload
 };
 
