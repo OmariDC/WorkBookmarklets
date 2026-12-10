@@ -3261,12 +3261,15 @@ return { name: r.lead.name, email, phone, campaign: r.lead.campaign || '', agent
 // TEMPORARY: the MB Mail leads each list shows, with the lead's number,
 // email and whoever is assigned it, so Lead Re setup's Close all can close
 // them without anyone being assigned them. Kept per list, as each is read
-// on its own.
+// on its own. Pending shows no source, so a Pending lead's comes from its
+// Lead Checker result (the source the Lead Checker read on Konnect Live).
 const ASSIGNED_LEADS_KEY = '_workToolsAssignedLeads';
 
-function assignedLeadsFrom(customers) {
-return (customers || []).filter((c) => c && /^mb\s*mail$/i.test(String(c.source || '').trim())).map((c) => ({
-key: c.key || '', name: c.name || '', phone: String(c.phone || c.mobile || c.landline || '').replace(/\s+/g, ''), email: String(c.email || '').trim(), campaign: c.campaign || '', source: c.source, agent: c.assigned && c.agentName ? c.agentName : ''
+// Pure. sourceOf gives a lead's source when its list has none.
+function assignedLeadsFrom(customers, sourceOf) {
+const source = (c) => String(c.source || (sourceOf ? sourceOf(c) : '') || '').trim();
+return (customers || []).filter((c) => c && /^mb\s*mail$/i.test(source(c))).map((c) => ({
+key: c.key || '', name: c.name || '', phone: String(c.phone || c.mobile || c.landline || '').replace(/\s+/g, ''), email: String(c.email || '').trim(), campaign: c.campaign || '', source: source(c), agent: c.assigned && c.agentName ? c.agentName : ''
 }));
 }
 
@@ -3274,7 +3277,8 @@ function publishAssignedLeads(pageType, customers) {
 try {
 const stored = JSON.parse(localStorage.getItem(ASSIGNED_LEADS_KEY) || 'null');
 const byPage = stored && isStoredTimeFresh(stored.savedAt) && stored.byPage ? stored.byPage : {};
-const leads = assignedLeadsFrom(customers);
+const index = buildLeadCheckerResultIndex(loadLeadCheckerImportState().results);
+const leads = assignedLeadsFrom(customers, (c) => (findLeadCheckerResultForCustomerIndexed(c, index) || {}).source);
 const before = JSON.stringify((byPage[pageType] || {}).leads || []);
 if (before === JSON.stringify(leads)) return;
 byPage[pageType] = { at: new Date().toISOString(), leads };
@@ -4839,6 +4843,7 @@ if (!parsed.headerOk) { writeDeskStatus(id, 'failed', 'The Lead Checker results 
 const held = loadLeadCheckerImportState().results;
 if (held && held.length) {
 saveLeadCheckerImportState({ rawInput: '', results: classifyLeadCheckerImportRows(refreshPostClosureResults(held, parsed.rows, new Date().toISOString())) });
+republishAssignedLeads();
 if (currentPanelMode === 'normal') redrawWhenNotTyping(redrawLeadsPanel);
 }
 // One lead the desk asked about: its answer goes back by itself, with the
@@ -5656,6 +5661,13 @@ console.warn('[SLA Manager] Could not save the Lead Checker results (browser sto
 }
 }
 
+// New Lead Checker results can name a Pending lead's source, so Close all's
+// list is shared again. A list not read this session is left as it was.
+function republishAssignedLeads() {
+if (currentPendingCustomers.length) publishAssignedLeads(PAGE_PENDING, currentPendingCustomers);
+if (currentCustomers.length) publishAssignedLeads(PAGE_SLA, currentCustomers);
+}
+
 // The Lead Checker replaces tabs and newlines inside fields, so a plain tab
 // split gives one cell per column.
 function parseLeadCheckerImportTsv(rawText) {
@@ -5756,6 +5768,7 @@ return { ...r, postClosureAction: newer.postClosureAction, postClosureReason: ne
 function addLeadCheckerResults(rows) {
 const merged = mergeLeadCheckerResults(loadLeadCheckerImportState().results, rows, new Date().toISOString());
 saveLeadCheckerImportState({ rawInput: '', results: merged });
+republishAssignedLeads();
 savePostClosureForDesk(rows);
 saveSendThroughForDesk(rows);
 return merged;
@@ -5802,6 +5815,8 @@ const eoUnread = emailOnlyAssignmentsFrom([{ ok: true, lead: { key: 'k5', name: 
 if (eoUnread.length !== 0) failures.push('Expected a lead whose details could not be read never to be recorded as Email Only');
 const sharedAssigned = assignedLeadsFrom([{ key: 'k6', name: 'Ann Able', mobile: '07700 900161', email: 'ann@example.com', campaign: 'X', source: 'MB Mail', assigned: true, agentName: 'Agent A' }, { key: 'k7', name: 'Bo Baker', source: 'Website', assigned: false, agentName: null }, { key: 'k8', name: 'Cy Cole', landline: '01632 960001', source: 'MB Mail', assigned: false, agentName: null }]);
 if (JSON.stringify(sharedAssigned) !== JSON.stringify([{ key: 'k6', name: 'Ann Able', phone: '07700900161', email: 'ann@example.com', campaign: 'X', source: 'MB Mail', agent: 'Agent A' }, { key: 'k8', name: 'Cy Cole', phone: '01632960001', email: '', campaign: '', source: 'MB Mail', agent: '' }])) failures.push('Expected only MB Mail leads to be shared for Close all, with their number, email and any agent');
+const sharedPending = assignedLeadsFrom([{ key: 'p1', name: 'Di Dale', mobile: '07700 900162', callbackType: 'New' }, { key: 'p2', name: 'Ed Ely', mobile: '07700 900163', callbackType: 'New' }], (c) => (c.key === 'p1' ? 'MB Mail' : 'Website'));
+if (sharedPending.map((l) => `${l.key}|${l.source}`).join() !== 'p1|MB Mail') failures.push('Expected a Pending lead to be shared for Close all when its Lead Checker result says MB Mail');
 if (!nameAppearsIn('Mr Alex Sample', 'Name ALEX  SAMPLE') || nameAppearsIn('Mr Alex Sample', 'Sam Buyer') || nameAppearsIn('', 'anything')) failures.push('Expected the pop-up name check to match on the name words, title dropped');
 const first = parseLeadCheckerImportTsv(sampleTsv).rows;
 const second = [
