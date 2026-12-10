@@ -32,6 +32,11 @@
 <div id="idle">
  <button ng-click="navToManualOutbound()" id="newOut">New Manual Outbound Call</button>
 </div>
+<div id="outbound" class="hide">
+ <button ng-click="goBackToIdleView()" id="goBack">Go Back</button>
+ <input ng-model="searchText" type="search" id="searchText"><button class="btn btn-success" id="btnSearchCustomers" ng-click="searchCustomers(searchText)">Search</button>
+ <table class="table table-striped text-left"><thead><tr><th></th><th>Name</th><th>Details</th><th>Vehicles</th><th>Magic Num</th><th>Dealer</th><th>Brand</th><th>Campaign</th><th>Best Number</th><th>Email</th><th>Address</th><th>Confirm</th></tr></thead><tbody id="searchRows"></tbody></table>
+</div>
 <div id="parked" class="hide">
  <table><thead><tr><th></th><th>Name</th><th>Details</th><th>Vehicles</th><th>Magic Num</th><th>Dealer</th><th>Brand</th><th>Campaign</th><th>Best Number</th><th>Email</th><th>Address</th><th>Confirm</th></tr></thead><tbody id="parkedRows"></tbody></table>
 </div>
@@ -69,7 +74,7 @@ const LEVEL2 = { 'Customer Hub Team': ['', 'Appointment', 'No Appointment', 'No 
 // 'Mis-directed' is spelt apart on purpose (it is not the real page's
 // wording): the send through run matches its options by letters only.
 const LEVEL3 = {
- 'No Opportunity': ['', 'Catch All - Customer Bought Elsewhere', 'Catch All - Ongoing / Actioned by Dealer', 'Catch All - Email Only Lead', 'Catch All - In Market Would Not Commit to appoint', 'Email Only Lead - Max Attempts - Do Not go to E m', 'Mis-directed'],
+ 'No Opportunity': ['', 'Catch All - Customer Bought Elsewhere', 'Catch All - Ongoing / Actioned by Dealer', 'Catch All - Email Only Lead', 'Catch All - In Market Would Not Commit to appoint', 'Email Only Lead - Max Attempts - Do Not go to E m', 'Mis-directed', 'S&Y Invalid lead drop'],
  Ongoing: ['', 'In Progress with Dealer', 'Defer to Site', 'Hub Reservation', 'Email Only Lead']
 };
 const LOAD_DELAY = 400;
@@ -272,6 +277,25 @@ $('finished').addEventListener('click', () => {
   if (next === 'Available') schedulePresent();
  }, 300);
 });
+// New Manual Outbound Call: a search by number, email or name, and Select
+// opens the customer without dialling.
+$('newOut').addEventListener('click', () => { events.push('manual-outbound'); $('searchRows').innerHTML = ''; $('searchText').value = ''; location.hash = '#!/select-call-type/calldirection/outbound/manual/true'; });
+$('goBack').addEventListener('click', () => { location.hash = '#!/idle'; });
+$('btnSearchCustomers').addEventListener('click', () => {
+ const term = $('searchText').value.trim().toLowerCase();
+ const digits = term.replace(/\D/g, '');
+ events.push('search:' + term);
+ const hits = customers.filter((c) => (digits.length >= 10 && String(c.phone || '').replace(/\D/g, '').slice(-10) === digits.slice(-10)) || String(c.email || '').toLowerCase() === term || (!digits && c.name.toLowerCase().includes(term)));
+ setTimeout(() => {
+  $('searchRows').innerHTML = hits.map((c) => `<tr><td></td><td><a>${esc(c.name)}</a></td><td></td><td></td><td></td><td>Preston</td><td>Vauxhall</td><td>${esc(c.leads[0].CampaignName)}</td><td>${esc(c.phone || '')}</td><td>${esc(c.email || '')}</td><td>1 Example Street</td><td><button class="btn btn-success" ng-click="eventHandler({customer: customer})" data-id="${esc(c.id)}">Select</button></td></tr>`).join('');
+  $('searchRows').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+   current = mock.customer(b.dataset.id);
+   events.push('select:' + current.id);
+   buildCall(current, null);
+   location.hash = '#!/call/outbound/customer/1/customerIntervention/2/queue/3';
+  }));
+ }, 300);
+});
 $('park').addEventListener('click', () => { events.push('PARK:' + current.id); current = null; location.hash = '#!/idle'; });
 
 function route() {
@@ -279,6 +303,7 @@ function route() {
  const onCall = /#!\/call\//.test(h);
  show('idle', !h || /#!\/idle/.test(h));
  show('parked', /search\/parked/.test(h));
+ show('outbound', /select-call-type/.test(h));
  show('present', /present-outbound-call/.test(h));
  show('call', onCall);
  if (/search\/parked/.test(h)) renderParked();

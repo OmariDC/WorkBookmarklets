@@ -247,6 +247,8 @@ return typeof lead.fields.HasPartExchange === 'boolean' ? lead.fields.HasPartExc
 // Closure results from the Lead Checker, and the Email Only leads it
 // assigned today.
 const EMAIL_ONLY_ASSIGNED_KEY = '_workToolsEmailOnlyAssigned';
+// TEMPORARY: the assigned leads SLA Manager sees, for Close all.
+const ASSIGNED_LEADS_KEY = '_workToolsAssignedLeads';
 const DESK_PROGRESS_KEY = '_leadResetDeskProgress';
 // What the agent decided on each lead in the three runs (done, skipped or
 // stopped, and why), for SLA Manager's "Copy review decisions".
@@ -389,15 +391,43 @@ const named = name ? list.filter((x) => normalise(stripNameTitle(x.name)) === na
 return named.length === 1 ? named[0] : null;
 }
 
-// Pure. The assigned Email Only lead a presented lead is, or null. Any
-// email read from the lead must match; a name is only used when no email
-// could be read at all.
+// Pure. A name as its words, with no title, case or punctuation, so
+// "Mr. Dan O'Neil" and "dan oneil" are the same.
+function nameWords(name) {
+return normalise(stripNameTitle(name)).replace(/['\u2019-]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter(Boolean);
+}
+
+// Pure. True when two names are the same person's: the same words, the
+// same first and last word (a middle name on one side only), or the
+// surname first on one side.
+function namesMatch(a, b) {
+const x = nameWords(a);
+const y = nameWords(b);
+if (!x.length || !y.length) return false;
+if (x.join(' ') === y.join(' ')) return true;
+if (x.length < 2 || y.length < 2) return false;
+const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+if (short.every((w) => long.includes(w))) return true;
+const ends = (w) => [w[0], w[w.length - 1]].sort().join(' ');
+return ends(x) === ends(y);
+}
+
+// Pure. The assigned Email Only lead a presented lead is, or null: by any
+// email read from it, else by a name only one assigned lead has (the
+// campaign splits two with the same name). The page carries other emails,
+// and a lead's email can differ from the one Konnect Manager showed, so an
+// email that does not match never rules a lead out. A wrong email still
+// stops at the EO note check.
 function matchEmailOnly(list, presented) {
 const emails = (presented.emails || []).map(normalise).filter(Boolean);
-if (emails.length) return list.find((x) => emails.includes(normalise(x.email))) || null;
-const name = normalise(stripNameTitle(presented.name));
-const named = name ? list.filter((x) => normalise(stripNameTitle(x.name)) === name) : [];
-return named.length === 1 ? named[0] : null;
+const byEmail = emails.length ? list.find((x) => emails.includes(normalise(x.email))) : null;
+if (byEmail) return byEmail;
+const names = [presented.name].concat(presented.names || []).filter(Boolean);
+const named = list.filter((x) => names.some((n) => namesMatch(n, x.name)));
+if (named.length === 1) return named[0];
+const campaigns = (presented.campaigns || []).map(normalise).filter(Boolean);
+const onCampaign = campaigns.length ? named.filter((x) => campaigns.includes(normalise(x.campaign))) : [];
+return onCampaign.length === 1 ? onCampaign[0] : null;
 }
 
 // Pure. Text to add after a box's contents so a shorthand sits on a line
@@ -595,7 +625,7 @@ return (Array.isArray(rows) ? rows : [])
 
 // Pure. One decision row. confirmed: what the agent said yes to on the way.
 function decisionRow(mode, lead, outcome, step, confirmed, typedWhy, at) {
-const run = mode === 'st' ? 'Send through' : mode === 'pc' ? 'Post Closure' : mode === 'eo' ? 'Email Only' : 'Re setup';
+const run = mode === 'st' ? 'Send through' : mode === 'pc' ? 'Post Closure' : mode === 'eo' ? 'Email Only' : mode === 'cl' ? 'Close all' : 'Re setup';
 const detail = mode === 'st' ? sendThroughDetail(lead) : mode === 'pc' ? [String(lead.shorthand || '').toUpperCase(), lead.reason].filter(Boolean).join(' · ') : (lead.campaign || '');
 const why = Array.from(new Set(confirmed || [])).concat(String(typedWhy || '').trim()).filter(Boolean).join('. ');
 return { at, run, name: lead.name || '', detail, outcome, step: outcome === 'Done' ? '' : (step || ''), why };
@@ -686,8 +716,18 @@ check('parked row found by phone', matchPerson([{ name: 'S B', phone: '077009001
 check('two rows with the name and nothing else is no match', matchPerson([{ name: 'Sam Buyer' }, { name: 'Sam Buyer' }], { name: 'Sam Buyer' }), null);
 const assigned = [{ name: 'Dan Davis', email: 'dan@example.com' }, { name: 'Eve Evans', email: 'eve@example.com' }];
 check('presented lead matched by email', matchEmailOnly(assigned, { name: 'Someone', emails: ['EVE@example.com'] }), assigned[1]);
-check('a lead whose email is not assigned is not worked', matchEmailOnly(assigned, { name: 'Dan Davis', emails: ['dan.other@example.com'] }), null);
-check('name only when no email was read', matchEmailOnly(assigned, { name: 'Mr Dan Davis', emails: [] }), assigned[0]);
+check('name when no email was read', matchEmailOnly(assigned, { name: 'Mr Dan Davis', emails: [] }), assigned[0]);
+check('other emails on the page do not stop a name match', matchEmailOnly(assigned, { name: 'Dan Davis', emails: ['agent@example.com', 'dan.other@example.com'] }), assigned[0]);
+check('names: surname first, middle name, title and punctuation', [namesMatch('Davis, Dan', 'Dan Davis'), namesMatch('Dan Alan Davis', 'Dan Davis'), namesMatch('Mrs. Ann O\'Neil', 'ann oneil'), namesMatch('Dan Davis', 'Dan Evans'), namesMatch('Dan', 'Dan Davis')], [true, true, true, false, false]);
+check('another name and email is not one of them', matchEmailOnly(assigned, { name: 'Fay Fox', emails: ['fay@example.com'] }), null);
+const twins = [{ name: 'Dan Davis', email: 'dan1@example.com', campaign: 'Peugeot - Email Only' }, { name: 'Dan Davis', email: 'dan2@example.com', campaign: 'Vauxhall - Email Only' }];
+check('two with the name: the campaign splits them, else no match', [matchEmailOnly(twins, { name: 'Dan Davis', emails: [], campaigns: ['Vauxhall - Email Only'] }), matchEmailOnly(twins, { name: 'Dan Davis', emails: [] })], [twins[1], null]);
+check('close all: the S&Y option is found in either wording', [optionWithWords(['(Select)', 'S&Y Invalid lead drop', 'Other'], 'S&Y Lead Drop'), optionWithWords(['S&Y lead drop'], 'S&Y Lead Drop'), optionWithWords(['Lead drop'], 'S&Y Lead Drop')], [1, 0, -1]);
+const rowsFound = [{ name: 'Dan Davis', phone: '07700900111', email: 'dan@example.com' }, { name: 'Dee Davis', phone: '07700900111', email: 'dee@example.com' }, { name: 'Eve Evans', phone: '07700900222', email: '' }];
+check('close all: the search row by number, the name splitting a shared number, else email', [chooseCustomerRow(rowsFound, { name: 'Eve Evans', phone: '07700 900222' }), chooseCustomerRow(rowsFound, { name: 'Dee Davis', phone: '07700900111' }), chooseCustomerRow(rowsFound, { name: 'Dan Davis', phone: '', email: 'DAN@example.com' })], [2, 1, 0]);
+check('close all: a name search takes only a matching name, once', [chooseCustomerRow(rowsFound.slice(2), { name: 'Mr Eve Evans' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Fay Fox' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Eve Evans' }, false)], [0, -1, -1]);
+check('close all: open leads, and ones Konnect has not completed', closableLeads([{ OutcomeFullHierarchy: 'None' }, { OutcomeFullHierarchy: 'Sales -> ART -> Appointment -> Test Drive', SalesLead: { IsCompleted: false } }, { OutcomeFullHierarchy: 'Sales -> Max Attempts Reached' }, { OutcomeFullHierarchy: 'Sales -> Sold', SalesLead: { IsCompleted: true } }]).length, 2);
+check('any name read from the lead counts', matchEmailOnly(assigned, { name: 'Agent Person', names: ['Eve Evans'], emails: [] }), assigned[1]);
 check('shorthand goes on a line of its own', [shorthandInsertion('', 'cad'), shorthandInsertion('Notes', 'cad'), shorthandInsertion('Notes ', 'cad'), shorthandInsertion('Notes\n', 'eo')], ['cad', '\ncad', '\ncad', 'eo']);
 const split = splitMine([{ name: 'Ann Able', email: 'ann.able@example.com', agent: '' }, { name: 'Bo Baker', email: 'bo.baker@example.com', agent: 'Agent One' }, { name: 'Cy Cole', email: 'cy.cole@example.com', agent: 'Agent Two' }], [{ name: 'Ann Able', email: 'ann.able@example.com' }], 'Agent One');
 check('mine: in my Parked Calls or assigned to me; the rest were only checked', [split.mine.map((l) => l.name), split.others.map((l) => l.name)], [['Ann Able', 'Bo Baker'], ['Cy Cole']]);
@@ -827,7 +867,7 @@ else localStorage.removeItem(DESK_DECISIONS_KEY);
 
 function loadSettings() {
 const s = readJson(SETTINGS_KEY) || {};
-return { reviewBeforePark: s.reviewBeforePark !== false, reviewBeforeFinish: s.reviewBeforeFinish !== false, emailOnlyAgent: s.emailOnlyAgent || '', stayAvailable: s.stayAvailable !== false };
+return { reviewBeforePark: s.reviewBeforePark !== false, reviewBeforeFinish: s.reviewBeforeFinish !== false, emailOnlyAgent: s.emailOnlyAgent || '', closeAllAgent: s.closeAllAgent || '', stayAvailable: s.stayAvailable !== false };
 }
 
 // ===================================================================
@@ -1067,7 +1107,8 @@ return 'Opened New Manual Outbound Call';
 }
 
 function readSearchRows() {
-const table = Array.from(document.querySelectorAll('table')).find((t) => /magic num/i.test(t.textContent || '') && t.querySelector('th'));
+const tables = Array.from(document.querySelectorAll('table')).filter((t) => /magic num/i.test(t.textContent || '') && t.querySelector('th'));
+const table = tables.find(isVisible) || tables[0];
 if (!table) return { headers: [], rows: [] };
 const headers = Array.from(table.querySelectorAll('th')).map((th) => normalise(th.textContent));
 const col = (name) => headers.indexOf(name);
@@ -1873,8 +1914,8 @@ function onPresentPage() {
 return /present-outbound-call/i.test(location.hash) && !!byClick(document, 'rejectCall');
 }
 
-// Who the presented lead is, from the page's own data: every email on the
-// call and the customer's name.
+// Who the presented lead is, from the page's own data: every email, name
+// and campaign on the call.
 function presentedPerson() {
 let scope = scopeOf(byClick(document, 'rejectCall'));
 let call = null;
@@ -1883,14 +1924,18 @@ if (scope.Call) { call = scope.Call; break; }
 }
 const emails = new Set();
 const phones = new Set();
+const names = new Set();
+const campaigns = new Set();
 let name = '';
 const walk = (value, depth) => {
 if (!value || depth > 5) return;
 if (typeof value === 'string') { if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())) emails.add(value.trim()); return; }
 if (typeof value !== 'object') return;
 if (Array.isArray(value)) { value.slice(0, 20).forEach((v) => walk(v, depth + 1)); return; }
-if (!name && typeof value.CustomerName === 'string') name = value.CustomerName;
-if (!name && typeof value.Forename === 'string') name = `${value.Forename} ${value.Surname || ''}`;
+if (typeof value.CustomerName === 'string' && value.CustomerName.trim()) names.add(value.CustomerName.trim());
+if (typeof value.Forename === 'string' && value.Forename.trim()) names.add(`${value.Forename} ${value.Surname || ''}`.trim());
+if (typeof value.CampaignName === 'string' && value.CampaignName.trim()) campaigns.add(value.CampaignName.trim());
+if (!name && names.size) name = Array.from(names)[0];
 Object.keys(value).filter((k) => !/^\$/.test(k)).slice(0, 80).forEach((k) => {
 if (/phone|mobile|tel|number/i.test(k) && /^(string|number)$/.test(typeof value[k]) && digitsOf(value[k]).length >= 10) phones.add(String(value[k]));
 walk(value[k], depth + 1);
@@ -1901,7 +1946,7 @@ walk(call, 0);
 // assigned lead's email can match, so other emails on the page do no harm.
 const main = document.querySelector('[ng-view], .main-content, main') || document.body;
 (String(main.innerText || '').match(EMAIL_PATTERN) || []).forEach((e) => emails.add(e));
-return { name: name.trim(), emails: Array.from(emails), phones: Array.from(phones) };
+return { name: name.trim(), names: Array.from(names), campaigns: Array.from(campaigns), emails: Array.from(emails), phones: Array.from(phones) };
 }
 
 // Who the customer already open on the call page is, in the same shape:
@@ -1909,14 +1954,17 @@ return { name: name.trim(), emails: Array.from(emails), phones: Array.from(phone
 function openPerson() {
 const emails = new Set();
 const phones = new Set();
-let name = '';
+const names = new Set();
+const campaigns = new Set();
 liveActivities().forEach(({ activity }) => {
 const lead = (activity && activity.SalesLead) || {};
 if (lead.EmailAddress) emails.add(String(lead.EmailAddress).trim());
 [lead.MobileNumber, lead.LandlineNumber].forEach((n) => { if (digitsOf(n).length >= 10) phones.add(String(n)); });
-if (!name && lead.CustomerName) name = String(lead.CustomerName);
+if (lead.CustomerName) names.add(String(lead.CustomerName).trim());
+if (activity && activity.CampaignName) campaigns.add(String(activity.CampaignName).trim());
 });
-return { name: name.trim(), emails: Array.from(emails), phones: Array.from(phones) };
+const all = Array.from(names);
+return { name: all[0] || '', names: all, campaigns: Array.from(campaigns), emails: Array.from(emails), phones: Array.from(phones) };
 }
 
 // yours: the leads the agent is going Available for, as the messages name them.
@@ -2499,7 +2547,7 @@ return sendThroughLeadsFrom(sendThroughSaved(), sendThroughMe());
 
 function loadDeskProgress() {
 const p = readJson(DESK_PROGRESS_KEY);
-return p && isFresh(p.savedAt) ? { savedAt: p.savedAt, pc: p.pc || {}, eo: p.eo || {}, st: p.st || {} } : { savedAt: new Date().toISOString(), pc: {}, eo: {}, st: {} };
+return p && isFresh(p.savedAt) ? { savedAt: p.savedAt, pc: p.pc || {}, eo: p.eo || {}, st: p.st || {}, cl: p.cl || {} } : { savedAt: new Date().toISOString(), pc: {}, eo: {}, st: {}, cl: {} };
 }
 function saveDeskProgress(progress) {
 progress.savedAt = new Date().toISOString();
@@ -2607,7 +2655,7 @@ await chooseCallOutcome(OUTCOME_NONE);
 if (halted || error instanceof Halted) return;
 opened = false;
 }
-addLog(`A lead that is not one of your ${run.yours} presented; ${opened ? 'rejected so it does not dial, and' : ''} left to you`);
+addLog(`A lead that is not one of your ${run.yours} presented (read as ${presented.name || 'no name'}, ${presented.emails.length} email${presented.emails.length === 1 ? '' : 's'} on the page); ${opened ? 'rejected so it does not dial, and' : ''} left to you`);
 const message = opened
 ? `This lead is not one of ${run.listed}. It has been rejected so it does not dial, and the call outcome is back to (Select a Call Outcome). Deal with it yourself and finish or park it, then carry on to wait for the next.`
 : `This lead is not one of ${run.listed}, and it could not be rejected. Reject it yourself before it dials, deal with it, then carry on to wait for the next.`;
@@ -2638,6 +2686,153 @@ endRun();
 
 const runEmailOnly = () => runPresenting('eo');
 const runSendThrough = () => runPresenting('st');
+
+// TEMPORARY: Close all closes down the leads assigned to the owner, from
+// the list SLA Manager shares: each is searched for under New Manual
+// Outbound Call (no waiting for it to present), every open lead on it set
+// to the S&Y lead drop outcome, then Finished on Shift Start. Remove once
+// that queue is clear.
+const CLOSE_ALL_OUTCOME_PATH = ['Customer Hub Team', 'No Opportunity', 'S&Y Lead Drop'];
+
+// Pure. The option holding every word wanted, so "S&Y Lead Drop" finds
+// "S&Y Invalid lead drop" too. Only one may match.
+function optionWithWords(texts, wanted) {
+const exact = chooseOptionIndex(texts, wanted);
+if (exact >= 0) return exact;
+const words = normalise(wanted).split(' ').filter(Boolean);
+const hits = texts.map((t, i) => (words.every((w) => normalise(t).split(' ').includes(w)) ? i : -1)).filter((i) => i >= 0);
+return hits.length === 1 ? hits[0] : -1;
+}
+
+// The assigned leads SLA Manager last saw on each of its lists, once each.
+function assignedLeadsSaved() {
+const saved = readJson(ASSIGNED_LEADS_KEY);
+if (!saved || !isFresh(saved.savedAt) || !saved.byPage) return [];
+const byKey = new Map();
+Object.values(saved.byPage).forEach((page) => (page && Array.isArray(page.leads) ? page.leads : []).forEach((l) => {
+const key = l.key || `${normalise(l.name)}|${digitsOf(l.phone)}|${normalise(l.email)}`;
+if (l.agent && !byKey.has(key)) byKey.set(key, { ...l, key });
+}));
+return Array.from(byKey.values());
+}
+
+function closeAllAgents() {
+return Array.from(new Set(assignedLeadsSaved().map((l) => l.agent))).sort();
+}
+
+// Whose leads to close: the name picked, else the Email Only name.
+function closeAllMe() {
+const agents = closeAllAgents();
+const chosen = loadSettings().closeAllAgent;
+if (agents.includes(chosen)) return chosen;
+const eo = emailOnlyMe();
+return agents.includes(eo) ? eo : '';
+}
+
+function closeAllLeads() {
+const me = closeAllMe();
+return me ? assignedLeadsSaved().filter((l) => l.agent === me) : [];
+}
+
+// Pure. The search row that is the lead, as an index, or -1: by number,
+// then email; a name only splits several such rows, or stands alone when
+// the search was by name.
+function chooseCustomerRow(rows, lead, byName) {
+const phone = digitsOf(lead.phone);
+const email = normalise(lead.email);
+const pools = [phone.length >= 10 ? rows.filter((r) => digitsOf(r.phone) === phone) : [], email ? rows.filter((r) => normalise(r.email) === email) : []];
+if (byName) pools.push(rows);
+for (const pool of pools) {
+if (pool.length === 1 && (!byName || pool !== rows || namesMatch(pool[0].name, lead.name))) return rows.indexOf(pool[0]);
+const named = pool.filter((r) => namesMatch(r.name, lead.name));
+if (named.length === 1) return rows.indexOf(named[0]);
+}
+return -1;
+}
+
+// From Shift Start: New Manual Outbound Call, a search by number, else
+// email, else name, then Select (which opens it without dialling).
+async function searchAndOpenAssigned(ctx, lead) {
+if (onCallPage()) return 'Customer already open';
+if (!isVisible(document.getElementById('btnSearchCustomers'))) {
+await waitFor(onIdlePage, 15000);
+await openManualOutbound();
+}
+const terms = [[digitsOf(lead.phone).length >= 10 ? String(lead.phone).replace(/\s+/g, '') : '', false], [lead.email, false], [stripNameTitle(lead.name), true]].filter(([t]) => t);
+for (const [term, byName] of terms) {
+const rows = await runSearch(term);
+const index = chooseCustomerRow(rows, lead, byName);
+if (index < 0) continue;
+const row = rows[index];
+(row.confirm || row.tr).click();
+if (!await waitFor(onCallPage, 20000)) throw new NeedsYou('The customer did not open. Press Select on the right customer yourself.', { carryOnLabel: 'Done, carry on' });
+await settledLeads();
+return `Customer opened (found by ${byName ? 'name' : term === lead.email ? 'email' : 'number'})`;
+}
+throw new NeedsYou(`${lead.name} was not found clearly${lead.phone ? ' by ' + lead.phone : ''}${lead.email ? ' or ' + lead.email : ''}. Search and press Select yourself, or skip this one.`, { carryOnLabel: 'Opened it, carry on' });
+}
+
+// The leads Konnect still has open on this customer. A lead it has not
+// completed counts even when an outcome was set on it earlier.
+function closableLeads(activities) {
+return activities.filter((a) => isOpenLead(a) || (a.SalesLead && a.SalesLead.IsCompleted === false));
+}
+
+// Every open lead on the customer gets the closing outcome, one tab at a time.
+async function closeEveryOpenLead(ctx) {
+const open = closableLeads((await settledLeads()).map(({ activity }) => activity));
+if (!open.length) throw new NeedsYou('No open lead was found on this customer. Close it yourself and skip it.', { noCarry: true });
+for (const activity of open) {
+ctx.activity = activity;
+if (!await bringLeadIntoView(activity)) throw new NeedsYou(`Open the ${activity.CampaignName || 'next lead\'s'} tab yourself, then carry on.`, { carryOnLabel: 'Done, carry on', onConfirm: () => {} });
+await setLeadOutcome(activity, CLOSE_ALL_OUTCOME_PATH, optionWithWords);
+}
+return `${open.length} open lead${open.length === 1 ? '' : 's'} set to ${CLOSE_ALL_OUTCOME_PATH.join(' > ')}`;
+}
+
+const CLOSE_ALL_RUN = [
+{ label: 'Search for the customer and press Select', run: searchAndOpenAssigned },
+{ label: 'Call outcome: Update Outcomes', run: () => chooseCallOutcome(OUTCOME_UPDATE_ONLY) },
+{ label: 'Lead outcome on every open lead: Customer Hub Team > No Opportunity > S&Y Lead Drop', run: closeEveryOpenLead },
+{ label: 'Next status: Shift Start', run: () => setNextStatus(STATUS_WHILE_RESETTING) },
+{ label: 'Check before Finished', run: reviewBeforeFinish },
+{ label: 'Press Finished', run: pressFinished }
+];
+
+async function runCloseAll() {
+if (state.running) return;
+const run = 'cl';
+beginRun(run);
+try {
+const settings = loadSettings();
+const progress = loadDeskProgress();
+const left = () => closeAllLeads().filter((l) => !progress.cl[l.key]);
+state.deskCount = { done: 0, total: left().length };
+if (!left().length) { addLog('No assigned leads left to close'); return; }
+if (!await askToCarryOn(`${left().length} lead${left().length === 1 ? '' : 's'} assigned to ${closeAllMe()} will be searched for and closed as ${CLOSE_ALL_OUTCOME_PATH.join(' > ')}, every open lead on each customer, then Finished.`, 'Close them all')) return;
+if (onPresentPage()) { if (!await askToCarryOn('A lead is presenting. Deal with it yourself first, then carry on.', 'Done, carry on')) return; }
+if (!onCallPage() && !await outsideLead(ensureShiftStart, false)) return;
+while (left().length && !state.stopRequested) {
+const lead = left()[0];
+state.deskLead = lead;
+state.ctx = { log: addLog, settings };
+addLog(`Started ${lead.name}`);
+const outcome = await runLeadSteps(lead, CLOSE_ALL_RUN);
+if (!outcome) break;
+progress.cl[lead.key] = outcome;
+saveDeskProgress(progress);
+state.deskCount.done++;
+addLog(`${outcome}: ${lead.name}`);
+if (outcome === 'Skipped' && onCallPage() && !await askToCarryOn(skippedMessage('the next one can be searched for'), 'Done, carry on')) break;
+state.ctx = null;
+}
+if (!state.stopRequested && !left().length) addLog('All your assigned leads are closed');
+} catch (error) {
+logRunError(error);
+} finally {
+endRun();
+}
+}
 
 // ===================================================================
 // PANEL
@@ -3062,6 +3257,29 @@ ${left ? startButton('startEo', 'Start') : '<div class="muted small">All done.</
 </div>`, listGroup('Email Only leads', doneCount, rows)];
 }
 
+// TEMPORARY: the Close all view, opened from More.
+function renderCloseAllView() {
+const agents = closeAllAgents();
+if (!agents.length) {
+return [`<div class="card col empty close-all"><strong>No assigned leads shared yet</strong><div class="muted small">Open Konnect Manager with SLA Manager running. It shares the leads its lists show as assigned, and they show here.</div></div>`];
+}
+const me = closeAllMe();
+if (!me) {
+return [`<div class="card col ask-me close-all"><strong>Whose assigned leads are to be closed?</strong><div class="muted small">Pick your name once. It is remembered.</div>${agents.map((a) => `<button type="button" class="btn sec wide" data-action="clMe" data-agent="${escapeHtml(a)}">${escapeHtml(a)}</button>`).join('')}</div>`];
+}
+const leads = closeAllLeads();
+const done = loadDeskProgress().cl;
+const left = leads.filter((l) => !done[l.key]).length;
+const names = leads.map((l) => `<div class="small">${escapeHtml(l.name)}${done[l.key] ? ` <span class="muted">(${escapeHtml(done[l.key])})</span>` : ''}</div>`).join('');
+return [`<div class="card col close-all">
+<div class="big-count"><strong>${left}</strong><span>lead${left === 1 ? '' : 's'} assigned to ${escapeHtml(me)} to close</span></div>
+<div class="muted small">Temporary. From Shift Start, each one is searched for under New Manual Outbound Call by its number (else email, else name) and opened with Select, so it does not dial. Then Update Outcomes, every open lead on the customer set to ${escapeHtml(CLOSE_ALL_OUTCOME_PATH.join(' > '))}, next status Shift Start, and Finished.</div>
+${left ? startButton('startCloseAll', 'Close all') : '<div class="muted small">All done.</div>'}
+<button type="button" class="btn sec small" data-action="clMe" data-agent="">Not ${escapeHtml(me)}? Change</button>
+${names ? `<div class="col">${names}</div>` : ''}
+</div>`];
+}
+
 // Two lines per person: the name, then the Lead Checker's reason and the
 // outcome that will be set. next: mark the first one still to do as Next.
 function sendThroughRows(leads, done, next) {
@@ -3155,6 +3373,12 @@ function runInfo(leads, progress) {
 if (state.mode === 'here') {
 const lead = state.hereLead;
 return { left: 'This customer', right: 'Stops in the new lead', percent: null, name: lead.name, meta: lead.campaign || '', steps: true, count: '', short: '' };
+}
+if (state.mode === 'cl') {
+const lead = state.deskLead;
+const done = (state.deskCount || {}).done || 0;
+const total = (state.deskCount || {}).total || 0;
+return { left: 'Close all (temporary)', right: `${done} of ${total} done`, percent: total ? Math.round((100 * done) / total) : 0, name: lead ? lead.name : 'Getting ready', meta: lead ? [lead.phone, lead.campaign].filter(Boolean).join(' · ') : '', steps: !!lead, count: total ? `${Math.min(done + 1, total)} of ${total}` : '', short: total ? `${Math.min(done + 1, total)}/${total}` : '' };
 }
 if (state.mode === 'pc' || state.mode === 'eo' || state.mode === 'st') {
 const lead = state.deskLead;
@@ -3277,8 +3501,8 @@ line.classList.toggle('bad', state_ === 'bad');
 // True when the run in hand, or the tab on show, is one that presses
 // Finished; the others park.
 function stopsBeforeFinish() {
-if (state.running) return state.mode === 'pc' || state.mode === 'eo' || state.mode === 'st';
-return ui.view === 'pc' || ui.view === 'eo' || ui.view === 'st';
+if (state.running) return state.mode === 'pc' || state.mode === 'eo' || state.mode === 'st' || state.mode === 'cl';
+return ui.view === 'pc' || ui.view === 'eo' || ui.view === 'st' || ui.view === 'cl';
 }
 
 function footerText(settings) {
@@ -3314,6 +3538,7 @@ if (state.notice) parts.push(renderNotice());
 parts.push(renderTabs(counts));
 if (ui.view === 'pc') parts.push(...renderSendBackView());
 else if (ui.view === 'eo') parts.push(...renderEmailOnlyView());
+else if (ui.view === 'cl') parts.push(...renderCloseAllView());
 else if (ui.view === 'st') parts.push(...renderSendThroughView());
 else parts.push(...renderReSetupView(source, leads, progress));
 parts.push(activityFold());
@@ -3441,10 +3666,11 @@ if (leads.length) acts.push(menuItem('copySummary', 'copy', 'Copy summary'));
 if (leads.some((l) => progress.byActivity[l.activityId])) acts.push(menuItem('clearRe', 'trash', 'Clear progress'));
 if (readJson(PASTED_RESULTS_KEY)) acts.push(menuItem('clearPasted', 'trash', 'Remove pasted results'));
 } else {
-if (Object.keys(desk[view] || {}).length) acts.push(menuItem(view === 'pc' ? 'clearPc' : view === 'st' ? 'clearSt' : 'clearEo', 'trash', 'Clear progress'));
-acts.push(menuItem('how', 'help', 'How it works'));
+if (Object.keys(desk[view] || {}).length) acts.push(menuItem({ pc: 'clearPc', st: 'clearSt', eo: 'clearEo', cl: 'clearCl' }[view], 'trash', 'Clear progress'));
+if (view !== 'cl') acts.push(menuItem('how', 'help', 'How it works'));
 }
 if ((emailOnlyAgents().length > 1 && emailOnlyMe()) || (sendThroughAgents().length > 1 && sendThroughMe())) acts.push(menuItem('changeMe', 'user', 'Change who I am'));
+if (view !== 'cl') acts.push(menuItem('closeAllView', 'stop', 'Close all my assigned leads (temporary)'));
 }
 if (acts.length) groups.push(acts.join(''));
 const version = versionState ? versionLineText(versionState) : '';
@@ -3924,6 +4150,8 @@ return;
 // Everything below starts or changes something, so it waits for any run
 // to end.
 if (state.running || state.checking) return;
+if (action === 'clMe') { saveSetting('closeAllAgent', target.getAttribute('data-agent') || ''); render(); return; }
+if (action === 'closeAllView') { ui.view = 'cl'; ui.howOpen = false; closeMenu(false); render(); return; }
 if (action === 'iAm') { saveSetting('emailOnlyAgent', target.getAttribute('data-agent') || ''); render(); return; }
 if (action === 'changeMe') { saveSetting('emailOnlyAgent', ''); ui.view = ui.view === 'st' && sendThroughSaved().length ? 'st' : 'eo'; ui.howOpen = false; render(); return; }
 if (action === 'stayAvailable') { saveSetting('stayAvailable', !loadSettings().stayAvailable); render(); return; }
@@ -3931,6 +4159,7 @@ if (action === 'startSt') { runSendThrough(); return; }
 if (action === 'start') { runAll(); return; }
 if (action === 'startPc') { runSendBack(); return; }
 if (action === 'startEo') { runEmailOnly(); return; }
+if (action === 'startCloseAll') { runCloseAll(); return; }
 if (action === 'checkParked') { checkParkedOnLive(); return; }
 if (action === 'checkLead') {
 const chosen = hereChoice();
@@ -3957,6 +4186,7 @@ if (action === 'clearRe') { try { localStorage.removeItem(PROGRESS_KEY); } catch
 if (action === 'clearPasted') { try { localStorage.removeItem(PASTED_RESULTS_KEY); } catch (error) { /* ignore */ } render(); return; }
 if (action === 'clearPc') { clearDeskProgress('pc'); return; }
 if (action === 'clearEo') { clearDeskProgress('eo'); return; }
+if (action === 'clearCl') { clearDeskProgress('cl'); return; }
 if (action === 'clearSt') { clearDeskProgress('st'); }
 }
 

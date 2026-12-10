@@ -278,7 +278,7 @@ async function emailOnly() {
 
   const atUma = await settle(page);
   check('pauses when a lead that is not assigned presents', /not one of the Email Only leads you assigned/.test(atUma.paused || ''), atUma.paused || atUma.log);
-  check('log says it was rejected and left to the agent', atUma.log.some((l) => /not one of your Email Only leads presented; rejected so it does not dial, and left to you/.test(l)), atUma.log);
+  check('log says it was rejected and left to the agent', atUma.log.some((l) => /not one of your Email Only leads presented \(read as Uma Unassigned, \d+ emails? on the page\); rejected so it does not dial, and left to you/.test(l)), atUma.log);
   const ev1 = atUma.events;
   check('status set to Available first', ev1[0] === 'status:Available', ev1);
   check('Dan rejected, not accepted', ev1.includes('reject:dan') && !ev1.includes('ACCEPT:dan'), ev1);
@@ -1331,9 +1331,81 @@ async function parkedMixedPass() {
   await context.close();
 }
 
+// The lead's email differs from the one Konnect Manager stored, and the
+// page carries other emails: the name still finds it, and the EO note
+// check is what catches the email.
+async function emailOnlyByName() {
+  console.log('\nEmail Only found by name');
+  const call = { CallID: 1, Customer: { Forename: 'Dan', Surname: 'Davis', EmailAddress: 'dan.davis@example.com' }, Dealer: { Name: 'Preston', Email: 'dealer@example.com' } };
+  const { context, page, errors } = await openDesk({
+    status: 'Shift Start',
+    queue: ['dan'],
+    customers: [{ id: 'dan', name: 'Dan Davis', email: 'dan.davis@example.com', call, leads: [{ ID: 'dan-2', CampaignName: 'Vauxhall - Email Only', OutcomeFullHierarchy: 'None', SourceName: 'AA Cars', notes: '' }] }]
+  }, {
+    _workToolsEmailOnlyAssigned: { leads: [{ name: 'Mr Dan Davis', email: 'dan.old@example.com', campaign: 'Vauxhall - Email Only', agent: 'Agent One' }] }
+  });
+  await page.click('#_leadResetPanel [data-action=view][data-view=eo]');
+  await press(page, 'reviewFinish');
+  await page.click('#_leadResetPanel [data-action=startEo]');
+  const at = await settle(page);
+  check('the lead is worked, not left as "not one of"', !/not one of/.test(at.paused || '') && at.events.includes('reject:dan'), at.paused || at.log);
+  check('it stops at the EO note, which has the lead\'s own email', /EO note in Call Notes has dan\.davis@example\.com, but the assigned lead's email is dan\.old@example\.com/.test(at.paused || ''), at.paused);
+  await press(page, 'stop');
+  check('no page errors', errors.length === 0, errors);
+  await context.close();
+}
+
+// TEMPORARY Close all: the owner's assigned leads from SLA Manager's list,
+// each searched for from Shift Start and closed, every open lead on it.
+async function closeAll() {
+  console.log('\nClose all (temporary)');
+  const open = (id, campaign) => ({ ID: id, CampaignName: campaign, OutcomeFullHierarchy: 'None', SourceName: 'AA Cars', notes: '' });
+  const { context, page, errors } = await openDesk({
+    status: 'Available',
+    customers: [
+      { id: 'dan', name: 'Dan Davis', email: 'dan.davis@example.com', phone: '07700 900131', leads: [open('dan-1', 'DS - Enquiry - New'), open('dan-2', 'DS - Enquiry - Used')] },
+      { id: 'eve', name: 'Eve Evans', email: 'eve.evans@example.com', phone: '', leads: [open('eve-1', 'Vauxhall - Email Only')] },
+      { id: 'pat', name: 'Pat Other', email: 'pat.other@example.com', phone: '07700 900133', leads: [open('pat-1', 'Vauxhall - Enquiry - New')] }
+    ]
+  }, {
+    _workToolsAssignedLeads: { byPage: {
+      sla: { leads: [
+        { key: 'k1', name: 'Dan Davis', phone: '07700900131', email: 'dan.davis@example.com', campaign: 'DS - Enquiry - New', agent: 'Agent One' },
+        { key: 'k3', name: 'Pat Other', phone: '07700900133', email: 'pat.other@example.com', campaign: 'Vauxhall - Enquiry - New', agent: 'Agent Two' }
+      ] },
+      pending: { leads: [{ key: 'k2', name: 'Eve Evans', phone: '', email: 'eve.evans@example.com', campaign: 'Vauxhall - Email Only', agent: 'Agent One' }] }
+    } },
+    _leadResetSettings: { reviewBeforeFinish: false }
+  });
+  await page.click('#_leadResetPanel [data-action=more]');
+  await page.click('#_leadResetPanel [data-action=closeAllView]');
+  const asked = await shadowText(page, '.close-all');
+  check('More opens Close all, which asks whose leads first', /Whose assigned leads are to be closed\?\s*Pick your name once/.test(asked || ''), asked);
+  await page.click('#_leadResetPanel [data-action=clMe][data-agent="Agent One"]');
+  check('Agent One has two leads to close', /^2\s*leads assigned to Agent One to close/.test(await shadowText(page, '.big-count') || ''), await shadowText(page, '.big-count'));
+  await page.click('#_leadResetPanel [data-action=startCloseAll]');
+  const confirm = await settle(page);
+  check('asks before closing anything', /2 leads assigned to Agent One will be searched for and closed/.test(confirm.paused || '') && confirm.events.length === 0, confirm);
+  await carryOn(page);
+  const out = await settle(page, 90000);
+  const ev = out.events;
+  check('status set to Shift Start first, never Available, nothing presented', ev[0] === 'status:Shift Start' && !ev.some((e) => /status:Available|presented:|reject:/.test(e)), ev);
+  check('Dan found by number, Eve (no number) by email', after(ev, 'search:07700900131', 'select:dan') && after(ev, 'search:eve.evans@example.com', 'select:eve'), ev);
+  const snap = (id) => out.snapshots.find((x) => x.customer === id) || { leads: [] };
+  const closed = (l) => (l.levels || []).join(' > ') === 'Customer Hub Team > No Opportunity > S&Y Invalid lead drop';
+  check('Dan: both open leads closed as S&Y Invalid lead drop', snap('dan').leads.length === 2 && snap('dan').leads.every(closed), snap('dan'));
+  check('Eve closed too', snap('eve').leads.every(closed) && snap('eve').leads.length === 1, snap('eve'));
+  check('Update Outcomes and next status Shift Start on each', ['dan', 'eve'].every((id) => snap(id).callOutcome === 'Update Outcomes (No Call Made)' && snap(id).next === 'Shift Start'), [snap('dan'), snap('eve')]);
+  check('Finished once each, and another agent\'s lead untouched', ev.filter((e) => /^FINISHED/.test(e)).join() === 'FINISHED:dan,FINISHED:eve' && !ev.some((e) => /pat/.test(e)), ev);
+  check('run ended, all closed', !out.running && out.log.some((l) => /All your assigned leads are closed/.test(l)), out.log);
+  check('progress saved for both', JSON.stringify(((await stored(page, '_leadResetDeskProgress')) || {}).cl) === JSON.stringify({ k1: 'Done', k2: 'Done' }), await stored(page, '_leadResetDeskProgress'));
+  check('no page errors', errors.length === 0, errors);
+  await context.close();
+}
+
 const tests = [postClosureNoReview, postClosureWithReview, postClosureAcrossLeads, postClosureOtherEmail, emailOnly, emailOnlyAlreadyOpen, secondLoadSkipAndStop, slowPage, notesPutBack, emailOnlyChecks,
   emailOnlyClearAndStop, pauseReopensThePanel, buttonBesideKonnectNotes, sharedStorage, realKonnectNotes, parkedCallsThroughManager, deskWaitsItsTurn, deskBeforeManager,
-  sendThroughPresents, sendThroughStop, sendThroughStayAvailable, sendThroughTwoOpenLeads, parkedMixedPass];
+  sendThroughPresents, sendThroughStop, sendThroughStayAvailable, sendThroughTwoOpenLeads, parkedMixedPass, emailOnlyByName, closeAll];
 const only = process.argv.slice(2);
 for (const test of tests) {
   if (only.length && !only.includes(test.name)) continue;

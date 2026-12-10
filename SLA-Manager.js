@@ -3258,6 +3258,31 @@ return { name: r.lead.name, email, phone, campaign: r.lead.campaign || '', agent
 }).filter((e) => e.email && !e.phone).map(({ phone, ...e }) => e);
 }
 
+// TEMPORARY: every assigned lead each list shows, with the agent and the
+// lead's number and email, so Lead Re setup's Close all can search for the
+// owner's own. Kept per list, as each is read on its own.
+const ASSIGNED_LEADS_KEY = '_workToolsAssignedLeads';
+
+function assignedLeadsFrom(customers) {
+return (customers || []).filter((c) => c && c.assigned && c.agentName).map((c) => ({
+key: c.key || '', name: c.name || '', phone: String(c.phone || c.mobile || c.landline || '').replace(/\s+/g, ''), email: String(c.email || '').trim(), campaign: c.campaign || '', agent: c.agentName
+}));
+}
+
+function publishAssignedLeads(pageType, customers) {
+try {
+const stored = JSON.parse(localStorage.getItem(ASSIGNED_LEADS_KEY) || 'null');
+const byPage = stored && isStoredTimeFresh(stored.savedAt) && stored.byPage ? stored.byPage : {};
+const leads = assignedLeadsFrom(customers);
+const before = JSON.stringify((byPage[pageType] || {}).leads || []);
+if (before === JSON.stringify(leads)) return;
+byPage[pageType] = { at: new Date().toISOString(), leads };
+localStorage.setItem(ASSIGNED_LEADS_KEY, JSON.stringify({ savedAt: new Date().toISOString(), byPage }));
+} catch (error) {
+console.warn('[SLA Manager] Could not save the assigned leads.');
+}
+}
+
 function recordEmailOnlyAssignments(results) {
 try {
 const fresh = emailOnlyAssignmentsFrom(results, new Map(currentCustomers.map((c) => [c.key, c])));
@@ -5774,6 +5799,8 @@ const eoAssigned = emailOnlyAssignmentsFrom([
 if (JSON.stringify(eoAssigned.map((e) => e.email)) !== JSON.stringify(['dan@example.com', 'eve@example.com'])) failures.push(`Expected only assigned Email Only leads to be recorded, got ${JSON.stringify(eoAssigned)}`);
 const eoUnread = emailOnlyAssignmentsFrom([{ ok: true, lead: { key: 'k5', name: 'Hal Hughes', campaign: 'X' }, agent: { name: 'Agent A' } }], new Map([['k5', { email: 'hal@example.com', phone: '', detailsRead: false }]]));
 if (eoUnread.length !== 0) failures.push('Expected a lead whose details could not be read never to be recorded as Email Only');
+const sharedAssigned = assignedLeadsFrom([{ key: 'k6', name: 'Ann Able', mobile: '07700 900161', email: 'ann@example.com', campaign: 'X', assigned: true, agentName: 'Agent A' }, { key: 'k7', name: 'Bo Baker', assigned: false, agentName: null }, { key: 'k8', name: 'Cy Cole', landline: '01632 960001', assigned: true, agentName: 'Agent B' }]);
+if (JSON.stringify(sharedAssigned) !== JSON.stringify([{ key: 'k6', name: 'Ann Able', phone: '07700900161', email: 'ann@example.com', campaign: 'X', agent: 'Agent A' }, { key: 'k8', name: 'Cy Cole', phone: '01632960001', email: '', campaign: '', agent: 'Agent B' }])) failures.push('Expected only assigned leads to be shared for Close all, with their number, email and agent');
 if (!nameAppearsIn('Mr Alex Sample', 'Name ALEX  SAMPLE') || nameAppearsIn('Mr Alex Sample', 'Sam Buyer') || nameAppearsIn('', 'anything')) failures.push('Expected the pop-up name check to match on the name words, title dropped');
 const first = parseLeadCheckerImportTsv(sampleTsv).rows;
 const second = [
@@ -7501,6 +7528,7 @@ return `${leadCountText(customers.length)} &middot; ${assigned} assigned &middot
 // repopulation; reusing the cache avoids the live table entirely.
 function displayPanel(customers, newCount = 0, removedCount = 0, invalidateCache = true) {
 currentCustomers = customers;
+publishAssignedLeads(PAGE_SLA, customers);
 refreshSendThroughAgents();
 currentPageType = PAGE_SLA;
 currentPanelMode = 'normal';
@@ -7537,6 +7565,7 @@ updateMissedWarning();
 // See displayPanel on invalidateCache.
 function displayPendingPanel(customers, newCount = 0, removedCount = 0, invalidateCache = true) {
 currentPendingCustomers = customers;
+publishAssignedLeads(PAGE_PENDING, customers);
 currentPageType = PAGE_PENDING;
 currentPanelMode = 'normal';
 if (invalidateCache) invalidateLeadsCache();
@@ -7674,6 +7703,7 @@ if (quiet) {
 // Only the lead data is loaded. The page the panel belongs to is left
 // alone: the checks may have been started from Pending.
 currentCustomers = customers;
+publishAssignedLeads(PAGE_SLA, customers);
 refreshSendThroughAgents();
 invalidateLeadsCache();
 return;
@@ -7962,6 +7992,8 @@ else if (kept.length !== log.length) localStorage.setItem(ASSIGN_LOG_KEY, JSON.s
 } catch (error) { removeStoredKey(ASSIGN_LOG_KEY); }
 const emailOnly = readStoredJson(EMAIL_ONLY_ASSIGNED_KEY);
 if (emailOnly && !isStoredTimeFresh(emailOnly.savedAt)) removeStoredKey(EMAIL_ONLY_ASSIGNED_KEY);
+const assignedLeads = readStoredJson(ASSIGNED_LEADS_KEY);
+if (assignedLeads && !isStoredTimeFresh(assignedLeads.savedAt)) removeStoredKey(ASSIGNED_LEADS_KEY);
 const sendThrough = readStoredJson(SEND_THROUGH_KEY);
 if (sendThrough && !isStoredTimeFresh(sendThrough.savedAt)) removeStoredKey(SEND_THROUGH_KEY);
 // This tool writes the Post Closure results the desk reads.
