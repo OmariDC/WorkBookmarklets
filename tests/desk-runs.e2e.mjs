@@ -1102,7 +1102,7 @@ async function sendThroughPresents() {
     rows: Array.from(r.querySelectorAll('.r')).map((row) => `${row.querySelector('.nm').textContent}|${row.querySelector('.meta').textContent}`), text: r.querySelector('.panel').textContent, foot: r.querySelector('.foot').textContent,
     fits: r.querySelector('.tabs').scrollWidth <= r.querySelector('.tabs').clientWidth
   }; });
-  check('a fourth tab "Send through" with its count, and the four tabs fit the panel', mine.tabs === 'Re setup,Post Closure,Email Only,Send through' && mine.tab === '2' && mine.fits, mine);
+  check('a fourth tab "Send through" with its count, and the tabs (Close all is the temporary fifth) fit the panel', mine.tabs === 'Re setup,Post Closure,Email Only,Send through,Close all' && mine.tab === '2' && mine.fits, mine);
   check('only my two leads are listed: name, then the reason and the outcome it will set', /^2\s*to send through to the dealership$/.test(mine.count) && JSON.stringify(mine.rows) === JSON.stringify(['Ann Able|Already Booked · In Progress with Dealer', 'Bob Baker|Fleet · Defer to Site']), mine);
   check('no other agent or their lead is mentioned, nor the unassigned one', !/Agent One|Agent Two|Cat Other|Del Nobody|Assigned to\b/.test(mine.text), mine.text);
   check('the footer says it stops before Finished by default', /Stops before Finished on each one/.test(mine.foot), mine.foot);
@@ -1365,9 +1365,12 @@ async function closeAll() {
     customers: [
       { id: 'dan', name: 'Dan Davis', email: 'dan.davis@example.com', phone: '07700 900131', leads: [open('dan-1', 'DS - Enquiry - New'), open('dan-2', 'DS - Enquiry - Used')] },
       { id: 'eve', name: 'Eve Evans', email: 'eve.evans@example.com', phone: '', leads: [open('eve-1', 'Vauxhall - Email Only')] },
-      { id: 'pat', name: 'Pat Other', email: 'pat.other@example.com', phone: '07700 900133', leads: [open('pat-1', 'Vauxhall - Enquiry - New')] }
+      { id: 'pat', name: 'Pat Other', email: 'pat.other@example.com', phone: '07700 900133', leads: [open('pat-1', 'Vauxhall - Enquiry - New')] },
+      { id: 'ray', name: 'Ray Rowe', email: '', phone: '07700 900134', leads: [open('ray-1', 'Peugeot - Enquiry - New')] }
     ]
   }, {
+    // Queue by Agent spells the name its own way; Dan is on both lists.
+    _slaAgentQueueSnapshot: { scannedAt: new Date().toISOString(), agents: [{ agentName: 'One Agent', queue: [{ email: 'dan.davis@example.com', phone: '07700900131' }, { email: '', phone: '07700 900134' }], doneIds: [] }] },
     _workToolsAssignedLeads: { byPage: {
       sla: { leads: [
         { key: 'k1', name: 'Dan Davis', phone: '07700900131', email: 'dan.davis@example.com', campaign: 'DS - Enquiry - New', agent: 'Agent One' },
@@ -1377,15 +1380,15 @@ async function closeAll() {
     } },
     _leadResetSettings: { reviewBeforeFinish: false }
   });
-  await page.click('#_leadResetPanel [data-action=more]');
-  await page.click('#_leadResetPanel [data-action=closeAllView]');
+  await page.click('#_leadResetPanel [data-action=view][data-view=cl]');
   const asked = await shadowText(page, '.close-all');
-  check('More opens Close all, which asks whose leads first', /Whose assigned leads are to be closed\?\s*Pick your name once/.test(asked || ''), asked);
+  check('the Close all tab says what it read from SLA Manager', /SLA Manager lists: saved \d\d:\d\d, 3 assigned \(Agent One 2, Agent Two 1\)\.\s*Queue by Agent: read \d\d:\d\d, 2 still to do \(One Agent 2\)\./.test(asked || ''), asked);
+  check('Close all asks whose leads first', /Whose assigned leads are to be closed\?\s*Pick your name once/.test(asked || '') && !/One Agent<|>One Agent/.test(await page.evaluate(() => document.querySelector('#_leadResetPanel').shadowRoot.querySelector('.ask-me').innerHTML)), asked);
   await page.click('#_leadResetPanel [data-action=clMe][data-agent="Agent One"]');
-  check('Agent One has two leads to close', /^2\s*leads assigned to Agent One to close/.test(await shadowText(page, '.big-count') || ''), await shadowText(page, '.big-count'));
+  check('Agent One has three to close: two from the lists, one only in the queue', /^3\s*leads assigned to Agent One to close/.test(await shadowText(page, '.big-count') || ''), await shadowText(page, '.big-count'));
   await page.click('#_leadResetPanel [data-action=startCloseAll]');
   const confirm = await settle(page);
-  check('asks before closing anything', /2 leads assigned to Agent One will be searched for and closed/.test(confirm.paused || '') && confirm.events.length === 0, confirm);
+  check('asks before closing anything', /3 leads assigned to Agent One will be searched for and closed/.test(confirm.paused || '') && confirm.events.length === 0, confirm);
   await carryOn(page);
   const out = await settle(page, 90000);
   const ev = out.events;
@@ -1396,9 +1399,11 @@ async function closeAll() {
   check('Dan: both open leads closed as S&Y Invalid lead drop', snap('dan').leads.length === 2 && snap('dan').leads.every(closed), snap('dan'));
   check('Eve closed too', snap('eve').leads.every(closed) && snap('eve').leads.length === 1, snap('eve'));
   check('Update Outcomes and next status Shift Start on each', ['dan', 'eve'].every((id) => snap(id).callOutcome === 'Update Outcomes (No Call Made)' && snap(id).next === 'Shift Start'), [snap('dan'), snap('eve')]);
-  check('Finished once each, and another agent\'s lead untouched', ev.filter((e) => /^FINISHED/.test(e)).join() === 'FINISHED:dan,FINISHED:eve' && !ev.some((e) => /pat/.test(e)), ev);
+  check('Ray, only in the queue, found by number and closed', after(ev, 'search:07700900134', 'select:ray') && snap('ray').leads.every(closed), snap('ray'));
+  check('Finished once each, and another agent\'s lead untouched', ev.filter((e) => /^FINISHED/.test(e)).join() === 'FINISHED:dan,FINISHED:eve,FINISHED:ray' && !ev.some((e) => /pat/.test(e)), ev);
   check('run ended, all closed', !out.running && out.log.some((l) => /All your assigned leads are closed/.test(l)), out.log);
-  check('progress saved for both', JSON.stringify(((await stored(page, '_leadResetDeskProgress')) || {}).cl) === JSON.stringify({ k1: 'Done', k2: 'Done' }), await stored(page, '_leadResetDeskProgress'));
+  const clDone = ((await stored(page, '_leadResetDeskProgress')) || {}).cl || {};
+  check('progress saved for all three', Object.keys(clDone).length === 3 && clDone.k1 === 'Done' && clDone.k2 === 'Done' && Object.keys(clDone).some((k) => /^q/.test(k)), clDone);
   check('no page errors', errors.length === 0, errors);
   await context.close();
 }

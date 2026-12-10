@@ -249,6 +249,8 @@ return typeof lead.fields.HasPartExchange === 'boolean' ? lead.fields.HasPartExc
 const EMAIL_ONLY_ASSIGNED_KEY = '_workToolsEmailOnlyAssigned';
 // TEMPORARY: the assigned leads SLA Manager sees, for Close all.
 const ASSIGNED_LEADS_KEY = '_workToolsAssignedLeads';
+// SLA Manager's Queue by Agent snapshot: each agent's queue rows.
+const AGENT_QUEUE_SNAPSHOT_KEY = '_slaAgentQueueSnapshot';
 const DESK_PROGRESS_KEY = '_leadResetDeskProgress';
 // What the agent decided on each lead in the three runs (done, skipped or
 // stopped, and why), for SLA Manager's "Copy review decisions".
@@ -727,6 +729,11 @@ const rowsFound = [{ name: 'Dan Davis', phone: '07700900111', email: 'dan@exampl
 check('close all: the search row by number, the name splitting a shared number, else email', [chooseCustomerRow(rowsFound, { name: 'Eve Evans', phone: '07700 900222' }), chooseCustomerRow(rowsFound, { name: 'Dee Davis', phone: '07700900111' }), chooseCustomerRow(rowsFound, { name: 'Dan Davis', phone: '', email: 'DAN@example.com' })], [2, 1, 0]);
 check('close all: a name search takes only a matching name, once', [chooseCustomerRow(rowsFound.slice(2), { name: 'Mr Eve Evans' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Fay Fox' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Eve Evans' }, false)], [0, -1, -1]);
 check('close all: open leads, and ones Konnect has not completed', closableLeads([{ OutcomeFullHierarchy: 'None' }, { OutcomeFullHierarchy: 'Sales -> ART -> Appointment -> Test Drive', SalesLead: { IsCompleted: false } }, { OutcomeFullHierarchy: 'Sales -> Max Attempts Reached' }, { OutcomeFullHierarchy: 'Sales -> Sold', SalesLead: { IsCompleted: true } }]).length, 2);
+check('close all: a queue row fingerprint is the one SLA Manager gives', queueItemId('a1@example.com', '07700 900171'), '1bdmcjk');
+const snapQ = { agents: [{ agentName: 'Agent Alpha', queue: [{ email: 'a1@example.com', phone: '07700900171' }, { email: '', phone: '07700900172' }, { email: '', phone: '' }], doneIds: [queueItemId('', '07700900172')] }, { agentName: 'Agent Bravo', queue: [{ email: 'b1@example.com', phone: '' }] }] };
+check('close all: queue rows still to do, with no empty or done ones', queuedLeadsFrom(snapQ).map((l) => [l.agent, l.name, l.phone]), [['Agent Alpha', 'a1@example.com', '07700900171'], ['Agent Bravo', 'b1@example.com', '']]);
+check('close all: one name per agent however it is spelt', distinctAgents(['Agent Alpha', 'Alpha Agent', 'Agent Bravo', '']), ['Agent Alpha', 'Agent Bravo']);
+check('close all: the lists first, then queue rows not already among them', mergeCloseAll([{ name: 'Ann Able', phone: '07700900171', email: '', agent: 'Agent Alpha' }], queuedLeadsFrom(snapQ).concat([{ name: 'x@example.com', phone: '', email: 'x@example.com', agent: 'Alpha Agent' }]), 'Agent Alpha').map((l) => l.name), ['Ann Able', 'x@example.com']);
 check('any name read from the lead counts', matchEmailOnly(assigned, { name: 'Agent Person', names: ['Eve Evans'], emails: [] }), assigned[1]);
 check('shorthand goes on a line of its own', [shorthandInsertion('', 'cad'), shorthandInsertion('Notes', 'cad'), shorthandInsertion('Notes ', 'cad'), shorthandInsertion('Notes\n', 'eo')], ['cad', '\ncad', '\ncad', 'eo']);
 const split = splitMine([{ name: 'Ann Able', email: 'ann.able@example.com', agent: '' }, { name: 'Bo Baker', email: 'bo.baker@example.com', agent: 'Agent One' }, { name: 'Cy Cole', email: 'cy.cole@example.com', agent: 'Agent Two' }], [{ name: 'Ann Able', email: 'ann.able@example.com' }], 'Agent One');
@@ -2716,8 +2723,51 @@ if (l.agent && !byKey.has(key)) byKey.set(key, { ...l, key });
 return Array.from(byKey.values());
 }
 
+// Pure. The same fingerprint SLA Manager gives a queue row, so the rows
+// it saw as done are left out.
+function queueItemId(email, phone) {
+const text = `${String(email || '').toLowerCase().trim()}|${String(phone || '').replace(/\D/g, '').slice(-10)}`;
+if (text === '|') return '';
+let hash = 5381;
+for (let i = 0; i < text.length; i++) hash = ((hash * 33) ^ text.charCodeAt(i)) >>> 0;
+return hash.toString(36);
+}
+
+// Pure. Each agent's queue rows still to do, from SLA Manager's Queue by
+// Agent snapshot. A row has an email and a number but no name.
+function queuedLeadsFrom(snapshot) {
+if (!snapshot || !Array.isArray(snapshot.agents)) return [];
+return snapshot.agents.flatMap((a) => {
+const done = new Set(a.doneIds || []);
+return (Array.isArray(a.queue) ? a.queue : []).filter((q) => queueItemId(q.email, q.phone) && !done.has(queueItemId(q.email, q.phone))).map((q) => ({
+key: `q${queueItemId(q.email, q.phone)}`, name: String(q.email || q.phone || '').trim(), phone: String(q.phone || '').replace(/\s+/g, ''), email: String(q.email || '').trim(), campaign: '', agent: a.agentName, fromQueue: true
+}));
+});
+}
+
+function queuedLeadsSaved() {
+const raw = readJson(AGENT_QUEUE_SNAPSHOT_KEY);
+return raw && isFresh(raw.scannedAt) ? queuedLeadsFrom(raw) : [];
+}
+
+// Pure. One name per agent, however each list spells it.
+function distinctAgents(names) {
+const out = [];
+names.filter(Boolean).forEach((n) => { if (!out.some((o) => o === n || namesMatch(o, n))) out.push(n); });
+return out.sort();
+}
+
+// Pure. An agent's leads from SLA Manager's lists, then the queue rows that
+// are not already among them (by number or email).
+function mergeCloseAll(assigned, queued, me) {
+const mine = (list) => list.filter((l) => l.agent === me || namesMatch(l.agent, me));
+const listed = mine(assigned);
+const same = (a, b) => (digitsOf(a.phone).length >= 10 && digitsOf(a.phone) === digitsOf(b.phone)) || (!!normalise(a.email) && normalise(a.email) === normalise(b.email));
+return listed.concat(mine(queued).filter((q) => !listed.some((l) => same(l, q))));
+}
+
 function closeAllAgents() {
-return Array.from(new Set(assignedLeadsSaved().map((l) => l.agent))).sort();
+return distinctAgents(assignedLeadsSaved().map((l) => l.agent).concat(queuedLeadsSaved().map((l) => l.agent)));
 }
 
 // Whose leads to close: the name picked, else the Email Only name.
@@ -2726,12 +2776,12 @@ const agents = closeAllAgents();
 const chosen = loadSettings().closeAllAgent;
 if (agents.includes(chosen)) return chosen;
 const eo = emailOnlyMe();
-return agents.includes(eo) ? eo : '';
+return agents.find((a) => eo && (a === eo || namesMatch(a, eo))) || '';
 }
 
 function closeAllLeads() {
 const me = closeAllMe();
-return me ? assignedLeadsSaved().filter((l) => l.agent === me) : [];
+return me ? mergeCloseAll(assignedLeadsSaved(), queuedLeadsSaved(), me) : [];
 }
 
 // Pure. The search row that is the lead, as an index, or -1: by number,
@@ -2904,7 +2954,7 @@ svg.ic { width: 14px; height: 14px; flex: none; stroke: currentColor; fill: none
 .btn:focus-visible, .tab:focus-visible, summary:focus-visible, input:focus-visible, .av:focus-visible, .rmain:focus-visible, .mi:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .grow { flex: 1; min-width: 0; }
-.tabs { display: flex; gap: 3px; background: #e5e5ea; border-radius: 10px; padding: 3px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 3px; background: #e5e5ea; border-radius: 10px; padding: 3px; }
 .tab { flex: 1; font-size: 12px; font-weight: 600; text-align: center; color: var(--muted); border-radius: 8px; padding: 6px 4px; white-space: nowrap; }
 .tab.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
 .tab em { font-style: normal; font-size: 10.5px; background: var(--tint); color: var(--acc); border-radius: 999px; padding: 0 6px; margin-left: 4px; }
@@ -3113,14 +3163,15 @@ return {
 re: leads.filter((l) => !progress.byActivity[l.activityId]).length,
 pc: splitMineNow(sendBackLeads()).mine.filter((l) => !desk.pc[l.key]).length,
 eo: emailOnlyLeads().filter((l) => !desk.eo[l.key]).length,
-st: sendThroughLeads().filter((l) => !desk.st[l.key]).length
+st: sendThroughLeads().filter((l) => !desk.st[l.key]).length,
+cl: closeAllLeads().filter((l) => !desk.cl[l.key]).length
 };
 }
 
 function renderTabs(counts) {
 const view = ui.view || 're';
 const tab = (key, label) => `<button type="button" class="tab${view === key ? ' on' : ''}" role="tab" data-action="view" data-view="${key}" aria-selected="${view === key}">${label}${counts[key] ? `<em>${counts[key]}</em>` : ''}</button>`;
-return `<div class="tabs" role="tablist" aria-label="Choose a run">${tab('re', 'Re setup')}${tab('pc', 'Post Closure')}${tab('eo', 'Email Only')}${tab('st', 'Send through')}</div>`;
+return `<div class="tabs" role="tablist" aria-label="Choose a run">${tab('re', 'Re setup')}${tab('pc', 'Post Closure')}${tab('eo', 'Email Only')}${tab('st', 'Send through')}${tab('cl', 'Close all')}</div>`;
 }
 
 // Which lead a list row stands for. The key is kept in the row so the
@@ -3257,15 +3308,31 @@ ${left ? startButton('startEo', 'Start') : '<div class="muted small">All done.</
 </div>`, listGroup('Email Only leads', doneCount, rows)];
 }
 
-// TEMPORARY: the Close all view, opened from More.
+// What Close all could read from SLA Manager, so an empty list says why.
+// Agent names and counts only, no customer details.
+function closeAllSources() {
+const time = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '?' : d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); };
+const byAgent = (leads) => distinctAgents(leads.map((l) => l.agent)).map((a) => `${a} ${leads.filter((l) => l.agent === a || namesMatch(l.agent, a)).length}`).join(', ');
+const a = readJson(ASSIGNED_LEADS_KEY);
+const q = readJson(AGENT_QUEUE_SNAPSHOT_KEY);
+const listed = assignedLeadsSaved();
+const queued = queuedLeadsSaved();
+return [
+!a ? 'SLA Manager lists: nothing saved yet (click Work Tools on Konnect Manager).' : !isFresh(a.savedAt) ? `SLA Manager lists: saved ${time(a.savedAt)}, too old.` : `SLA Manager lists: saved ${time(a.savedAt)}, ${listed.length} assigned${listed.length ? ` (${byAgent(listed)})` : ''}.`,
+!q ? 'Queue by Agent: not read (press Queue in SLA Manager).' : !isFresh(q.scannedAt) ? `Queue by Agent: read ${time(q.scannedAt)}, too old.` : `Queue by Agent: read ${time(q.scannedAt)}, ${queued.length} still to do${queued.length ? ` (${byAgent(queued)})` : ''}.`
+];
+}
+
+// TEMPORARY: the Close all tab.
 function renderCloseAllView() {
 const agents = closeAllAgents();
+const sources = `<div class="muted small sources">${closeAllSources().map(escapeHtml).join('<br>')}</div>`;
 if (!agents.length) {
-return [`<div class="card col empty close-all"><strong>No assigned leads shared yet</strong><div class="muted small">Open Konnect Manager with SLA Manager running. It shares the leads its lists show as assigned, and they show here.</div></div>`];
+return [`<div class="card col empty close-all"><strong>No assigned leads found yet</strong><div class="muted small">On Konnect Manager, click Work Tools so SLA Manager shares the assigned leads on its lists, and press Queue in SLA Manager so it reads Queue by Agent.</div>${sources}</div>`];
 }
 const me = closeAllMe();
 if (!me) {
-return [`<div class="card col ask-me close-all"><strong>Whose assigned leads are to be closed?</strong><div class="muted small">Pick your name once. It is remembered.</div>${agents.map((a) => `<button type="button" class="btn sec wide" data-action="clMe" data-agent="${escapeHtml(a)}">${escapeHtml(a)}</button>`).join('')}</div>`];
+return [`<div class="card col ask-me close-all"><strong>Whose assigned leads are to be closed?</strong><div class="muted small">Pick your name once. It is remembered.</div>${agents.map((a) => `<button type="button" class="btn sec wide" data-action="clMe" data-agent="${escapeHtml(a)}">${escapeHtml(a)}</button>`).join('')}${sources}</div>`];
 }
 const leads = closeAllLeads();
 const done = loadDeskProgress().cl;
@@ -3277,6 +3344,7 @@ return [`<div class="card col close-all">
 ${left ? startButton('startCloseAll', 'Close all') : '<div class="muted small">All done.</div>'}
 <button type="button" class="btn sec small" data-action="clMe" data-agent="">Not ${escapeHtml(me)}? Change</button>
 ${names ? `<div class="col">${names}</div>` : ''}
+${sources}
 </div>`];
 }
 
@@ -3670,7 +3738,6 @@ if (Object.keys(desk[view] || {}).length) acts.push(menuItem({ pc: 'clearPc', st
 if (view !== 'cl') acts.push(menuItem('how', 'help', 'How it works'));
 }
 if ((emailOnlyAgents().length > 1 && emailOnlyMe()) || (sendThroughAgents().length > 1 && sendThroughMe())) acts.push(menuItem('changeMe', 'user', 'Change who I am'));
-if (view !== 'cl') acts.push(menuItem('closeAllView', 'stop', 'Close all my assigned leads (temporary)'));
 }
 if (acts.length) groups.push(acts.join(''));
 const version = versionState ? versionLineText(versionState) : '';
