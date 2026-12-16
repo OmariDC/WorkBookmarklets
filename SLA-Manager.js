@@ -8975,7 +8975,9 @@ if (note.peeking) return `This page reloaded at ${when} while SLA Manager was re
 // Konnect finds its own login has run out and loads the page again.
 const again = note.startDay ? ' Nothing was lost: press Start my day again.' : ' Nothing was lost.';
 if (note.refreshing && note.quietMs >= 60 * 60 * 1000) return `Konnect reloaded this page at ${when}, on the first refresh of the leads after ${Math.round(note.quietMs / 3600000)} h left alone. That is most likely Konnect's own login running out, not SLA Manager.${again}`;
-if (note.refreshing) return `This page reloaded at ${when} while SLA Manager was refreshing the leads.${note.startDay ? ' Press Start my day again.' : ''} Please report it.`;
+// The refresh only presses Konnect's own refresh icon (getData), which
+// cannot reload the page, so a reload then is Konnect's own doing.
+if (note.refreshing) return `Konnect reloaded this page at ${when} while SLA Manager was refreshing the leads. SLA Manager only presses Konnect's own refresh button, so the reload came from Konnect, most likely its login being renewed.${again}`;
 return `This page reloaded at ${when} with SLA Manager idle${note.hidden ? ' and the tab in the background' : ''}, so it was not SLA Manager that reloaded it.`;
 }
 // The browser can put a background tab to sleep and load it again when it
@@ -9014,6 +9016,12 @@ if (!text) return;
 if (note.peeking) { try { sessionStorage.setItem(PEEK_OFF_KEY, '1'); } catch (error) { /* said all the same */ } }
 showToast(text, 30000);
 console.info(`[SLA Manager] ${text}`);
+// Start my day stopped with the page: offer it again on the strip, which
+// stays until closed, rather than only in a toast that goes.
+if (note.startDay && !dayRun.running) {
+dayRun = { running: false, cancelled: false, step: 0, resume: true, text: `Start my day was stopped when the page reloaded at ${formatTimeForInput(new Date(note.at))}. Nothing was lost.`, tone: 'warn' };
+showDayStrip(dayRun.text, 'warn');
+}
 }
 
 // The other page is only visited where the owner is not using this tab:
@@ -9297,7 +9305,7 @@ const keys = missedWarningKeys(leads, now);
 check('missed is marked Missed or past its time; then within 5 minutes; then within 15; assigned leads count too, and waiting lists the ones nobody holds', { missed: keys.missed, soon: keys.soon, due: keys.due, waiting: keys.waiting }, { missed: ['a', 'b', 'g'], soon: ['c', 'f'], due: ['d', 'i'], waiting: ['a', 'b', 'c', 'd', 'i'] });
 const none = { missed: 0, soon: 0, due: 0 };
 check('a read is fresh enough to notify from only while every list read is recent', [watchReadsFresh({ sla: { at: 1000 }, pending: null }, 1000 + 60000, 300000), watchReadsFresh({ sla: { at: 1000 }, pending: { at: 1000 } }, 1000 + 300001, 300000), watchReadsFresh({ sla: { at: 400000 }, pending: { at: 1000 } }, 400000, 300000)], [true, false, false]);
-check('a reload on the first refresh after hours alone is put down to Konnect\'s login, and Start my day is offered again', [/most likely Konnect's own login running out/.test(unloadNoteText({ at: 1000, refreshing: true, quietMs: 15 * 3600000, startDay: true }, 2000)), /press Start my day again/.test(unloadNoteText({ at: 1000, refreshing: true, quietMs: 15 * 3600000, startDay: true }, 2000)), /Please report it/.test(unloadNoteText({ at: 1000, refreshing: true, quietMs: 60000 }, 2000))], [true, true, true]);
+check('a reload during a refresh is put down to Konnect, and Start my day is offered again', [/most likely Konnect's own login running out/.test(unloadNoteText({ at: 1000, refreshing: true, quietMs: 15 * 3600000, startDay: true }, 2000)), /press Start my day again/.test(unloadNoteText({ at: 1000, refreshing: true, quietMs: 15 * 3600000, startDay: true }, 2000)), /Please report it/.test(unloadNoteText({ at: 1000, refreshing: true, quietMs: 60000 }, 2000)), /reload came from Konnect.*press Start my day again/.test(unloadNoteText({ at: 1000, refreshing: true, quietMs: 60000, startDay: true }, 2000))], [true, true, false, true]);
 check('a page replaced without warning: the sleep is named when the browser says so, else it is described; nothing with no trace', [/^Chrome put this tab to sleep/.test(silentEndText(0, true, 5000)), /^This page was loaded again without warning/.test(silentEndText(4000, false, 5000)), silentEndText(0, false, 5000)], [true, true, '']);
 check('the notification: totals in the title with missed first, then who holds them, then agents free', warningNotification({ unassigned: { missed: 1, soon: 2, due: 0 }, assigned: { missed: 1, soon: 1, due: 0 } }, 2), { title: '2 MISSED · 3 due in 5 mins', body: 'Unassigned: 1 missed, 2 due in 5 mins\nAssigned: 1 missed, 1 due in 5 mins\nAgents free: 2' });
 check('an empty line says none, and no agents free says none', warningNotification({ unassigned: none, assigned: { missed: 0, soon: 1, due: 2 } }, 0), { title: '1 due in 5 mins · 2 due in 15 mins', body: 'Unassigned: none\nAssigned: 1 due in 5 mins, 2 due in 15 mins\nAgents free: none' });
@@ -9352,7 +9360,7 @@ function renderDayStrip() {
 if (!dayRun.text) return '<div id="_slaDayStrip" hidden></div>';
 const button = dayRun.running
 ? (dayRun.cancelled ? '' : '<button type="button" class="sla-sec tight" onclick="window._cancelStartMyDay()" title="Stops once the step in hand has finished">Cancel</button>')
-: `<button type="button" class="sla-sec tight" onclick="window._cancelStartMyDay()" title="Close this line" aria-label="Close this line">${svgIcon('x', 12)}</button>`;
+: (dayRun.resume ? '<button type="button" class="sla-sec tight" onclick="window._startMyDay()" title="Runs Start my day from the beginning">Start again</button>' : '') + `<button type="button" class="sla-sec tight" onclick="window._cancelStartMyDay()" title="Close this line" aria-label="Close this line">${svgIcon('x', 12)}</button>`;
 return `<div id="_slaDayStrip" class="sla-link sla-day" role="status" data-tone="${dayRun.tone || ''}">
 <span aria-hidden="true" class="sla-dot ${dayRun.running ? 'busy' : (dayRun.tone === 'warn' ? 'warn' : '')}"></span>
 <span class="sla-grow">${escapeHtml(dayRun.text)}</span>${button}
@@ -9372,7 +9380,7 @@ button.querySelector('span').textContent = dayRun.running ? 'Running…' : 'Star
 }
 
 window._cancelStartMyDay = function() {
-if (!dayRun.running) { showDayStrip(''); return; }
+if (!dayRun.running) { dayRun.resume = false; showDayStrip(''); return; }
 dayRun.cancelled = true;
 showDayStrip(`Start my day: stopping once the ${DAY_STEPS[dayRun.step - 1]} step finishes`);
 };
