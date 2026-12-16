@@ -1000,27 +1000,42 @@ observer.observe(document.body, { childList: true, subtree: true });
 });
 }
 
-async function reloadCurrentMonthCampaigns() {
-const trigger = await waitForMonthSelectorTrigger();
-if (!trigger) return false;
-const label = trigger.querySelector('span.ng-binding')?.textContent?.trim();
-if (!label) return false;
 
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+// Pure. The month selector's "YYYY - Month" label for a date, and for the
+// month before it.
+function monthSelectorLabel(date) {
+return `${date.getFullYear()} - ${MONTH_NAMES[date.getMonth()]}`;
+}
+function previousMonthSelectorLabel(date) {
+return monthSelectorLabel(new Date(date.getFullYear(), date.getMonth() - 1, 1));
+}
+function sameMonthLabel(a, b) {
+return String(a || '').replace(/\s+/g, '').toLowerCase() === String(b || '').replace(/\s+/g, '').toLowerCase();
+}
+
+// Loads the campaigns for the month labelled `wanted` ("2026 - November").
+// The month is picked from today's date, not from what the selector last
+// showed, so it never sticks on an old month. Returns 'loaded', 'empty'
+// (the month has no campaigns yet, as on the 1st) or 'failed'.
+async function loadMonthCampaigns(wanted) {
+const trigger = await waitForMonthSelectorTrigger();
+if (!trigger) return 'failed';
 trigger.click();
 // Long timeout: the first visit to this route in a session can exceed 5s.
 const firstOption = await waitForElement('li[ng-click="monthToDateSelected(monthToDate)"]', 15000);
-if (!firstOption) return false;
+if (!firstOption) return 'failed';
 
 const options = Array.from(document.querySelectorAll('li[ng-click="monthToDateSelected(monthToDate)"]'));
-const target = options.find(li => li.textContent.trim() === label);
-if (!target) return false;
+const target = options.find(li => sameMonthLabel(li.textContent.trim(), wanted));
+if (!target) { trigger.click(); return 'failed'; }
 target.click();
 
 const firstRow = await waitForElement('tr[ng-repeat="camp in campaigns"]', 15000);
-if (!firstRow) return false;
+if (!firstRow) return 'empty';
 // Short settle delay before reading around 300 rows.
 await sleep(400);
-return true;
+return 'loaded';
 }
 
 // Column 9 is In Progress because the fixed showSLA=true, deferred=false URL
@@ -1045,26 +1060,44 @@ breakdown.sort((a, b) => b.inProgress - a.inProgress);
 return { total, sum, breakdown };
 }
 
+// Pure. The months to try for In Progress, in order: last month alone on
+// the 1st, else this month then last month.
+function inProgressMonths(now) {
+return now.getDate() === 1 ? [previousMonthSelectorLabel(now)] : [monthSelectorLabel(now), previousMonthSelectorLabel(now)];
+}
+
 // skipRestore lets _runAllMorningChecks go straight to the next check's page.
 window._checkInProgress = async function(skipRestore) {
 const originalHash = window.location.hash;
 try {
 window.location.hash = '#/onGoingCampaigns/module/-6/deferred/false/showSLA/true';
-const loaded = await reloadCurrentMonthCampaigns();
-if (!loaded) {
-return { ok: null, summary: 'Could not load the current month\'s campaigns. Stopped.' };
+// On the 1st the new month has next to nothing in it: the leads still
+// being worked are last month's, so that month is checked. Any other day
+// with an empty month falls back to last month the same way.
+const now = new Date();
+const plan = inProgressMonths(now);
+let month = plan[0];
+let loaded = await loadMonthCampaigns(month);
+if (loaded !== 'loaded' && plan[1]) {
+month = plan[1];
+loaded = await loadMonthCampaigns(month);
+}
+if (loaded === 'empty') return { ok: true, summary: `OK (0, nothing in ${month.replace(/^\d{4}\s*-\s*/, '')})` };
+if (loaded !== 'loaded') {
+return { ok: null, summary: `Could not load the campaigns for ${month}. Stopped.` };
 }
 const { total, sum, breakdown } = extractInProgressData();
 if (total === null) {
 return { ok: null, summary: 'Could not find the In Progress total. Stopped.' };
 }
+const which = month === monthSelectorLabel(now) ? '' : `, ${month.replace(/^\d{4}\s*-\s*/, '')}`;
 if (sum === total) {
-return { ok: true, summary: `OK (${total})` };
+return { ok: true, summary: `OK (${total}${which})` };
 }
 const diff = total - sum;
 return {
 ok: false,
-summary: `MISMATCH: top total ${total}, rows sum to ${sum} (off by ${diff})`,
+summary: `MISMATCH${which ? ` (${which.slice(2)})` : ''}: top total ${total}, rows sum to ${sum} (off by ${diff})`,
 details: breakdown.length > 0 ? breakdown.map(b => `${b.name}: ${b.inProgress}`) : ['(no rows have any In Progress)']
 };
 } finally {
@@ -1561,6 +1594,10 @@ const got = morningNumbersColumn([
 if (JSON.stringify(got) !== JSON.stringify(['7', '92', '0', '', '76', 'OK', 'OK', '0'])) failures.push(`the column as the sheet has it: got ${JSON.stringify(got)}`);
 const bad = morningNumbersColumn([{ key: 'sla', summary: '92' }, { key: 'inProgress', ok: false, summary: 'MISMATCH: top total 76, rows sum to 70 (off by 6)' }, { key: 'routedTo', ok: false, summary: '2 NOT ROUTED' }]);
 if (bad[4] !== 'MISMATCH: top total 76, rows sum to 70 (off by 6)' || bad[6] !== '2 NOT ROUTED') failures.push(`a failed check keeps its wording: got ${JSON.stringify(bad)}`);
+const firstOf = inProgressMonths(new Date(2027, 0, 1));
+const midMonth = inProgressMonths(new Date(2026, 11, 16));
+if (JSON.stringify(firstOf) !== JSON.stringify(['2026 - December']) || JSON.stringify(midMonth) !== JSON.stringify(['2026 - December', '2026 - November'])) failures.push(`In Progress months: got ${JSON.stringify([firstOf, midMonth])}`);
+if (morningNumbersColumn([{ key: 'inProgress', ok: true, summary: 'OK (76, November)' }])[4] !== '76') failures.push('the In Progress number is copied without the month');
 if (failures.length) reportSelfTestFailure('SLA Manager morning-numbers self-test FAILED:\n' + failures.join('\n'));
 else console.info('SLA Manager morning-numbers self-test passed');
 });
@@ -1658,7 +1695,6 @@ const NATIONAL_RESULTS_KEY = '_slaNationalCheckResults';
 // Written by Lead Re setup on the agent desktop (same site), read here.
 const LEAD_RESET_PROGRESS_KEY = '_leadResetProgress';
 const LEAD_RESET_DESK_PROGRESS_KEY = '_leadResetDeskProgress';
-const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 // Tabs and newlines would break the tab separated handoff.
 function tsvClean(value) {

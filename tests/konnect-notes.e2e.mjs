@@ -570,6 +570,19 @@ async function layout() {
   await page.press('.kn-bk-content input[placeholder="07700 900123"]', 'Enter');
   await sleep(300);
   check('Enter in Mobile still searches', /Accept the call first, then search|Searched Konnect|search/i.test(await toastText(page)), await toastText(page));
+  // Typing the name while the search ends: the redraw keeps the caret there.
+  await page.evaluate(() => {
+    const name = Array.from(document.querySelectorAll('.kn-bk-content .kn-bk-field')).find((f) => f.querySelector('.kn-bk-label').textContent === 'Name').querySelector('input');
+    name.focus();
+  });
+  await page.keyboard.type('Jo Exam');
+  await page.evaluate(() => KonnectNotes.renderPalette());
+  await page.keyboard.type('ple');
+  const typed = await page.evaluate(() => {
+    const name = Array.from(document.querySelectorAll('.kn-bk-content .kn-bk-field')).find((f) => f.querySelector('.kn-bk-label').textContent === 'Name').querySelector('input');
+    return { value: name.value, focused: document.activeElement === name };
+  });
+  check('a redraw while typing the name keeps the caret in the Name box', typed.value === 'Jo Example' && typed.focused, typed);
   check('no page errors on the layout pages', page.errors.length === 0, page.errors);
 }
 

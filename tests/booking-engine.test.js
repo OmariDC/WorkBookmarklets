@@ -513,5 +513,20 @@ test('a booking on a bank holiday is flagged, not blocked', () => {
   assert.ok(!r.errors.some((e) => /holiday/i.test(e)));
 });
 
+test('typed notes are spelt and written out in full, times left alone', () => {
+  const t = E.tidyNote;
+  assert.strictEqual(t('cust wants to px his car, 2k dep, max 300pm'), 'customer wants to part exchange his car, £2,000 deposit, max £300 per month');
+  assert.strictEqual(t('come in at 2pm tmrw w/ wife'), 'come in at 2pm tomorrow with wife');
+  assert.strictEqual(t('call at 10am or 3:30pm'), 'call at 10am or 3:30pm');
+  assert.strictEqual(t('budget £15k , o/s fin approx 3k'), 'budget £15,000, outstanding finance approximately £3,000');
+  assert.strictEqual(t('dont want a diesal, prefers auto'), "don't want a diesel, prefers automatic");
+  assert.strictEqual(t('needs 2 see the car b4 buying'), 'needs to see the car before buying');
+  assert.strictEqual(t('cust has 2 kids'), 'customer has 2 kids');
+  assert.strictEqual(t('she is intrested in the the 208 PHEV'), 'she is interested in the 208 PHEV');
+  assert.strictEqual(t('Short or long wheelbase'), 'Short or long wheelbase');
+  const r = build({ type: 'testdrive', date: { day: 10, month: 11 }, time: '11:00', vehicles: [{ make: 'Peugeot', model: '208', reg: 'AB12CDE' }], notes: ['cust wants appt asap'] });
+  assert.ok(r.lines.includes('-Customer wants appointment ASAP'), r.text);
+});
+
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

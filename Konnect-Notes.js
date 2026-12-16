@@ -9,7 +9,7 @@
   }
 
   const KN = window.KonnectNotes = {
-    version: '1.29.6'
+    version: '1.30.0'
   };
 
   /* Where the phrases and booking engine are fetched from. A test
@@ -850,6 +850,8 @@
       .kn-bk-status-error { color: #c62828; }
       /* The main action has a row to itself; the others sit under it and wrap as whole buttons when narrow. */
       .kn-bk-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+      .kn-bk-replace { display: flex; align-items: center; gap: 7px; margin: 0 0 8px; font-size: 12px; cursor: pointer; }
+      .kn-bk-replace input { margin: 0; }
       .kn-bk-actions .kn-button { white-space: nowrap; }
       .kn-bk-actions .kn-primary { flex: 1 0 100%; padding: 10px 14px; font-size: 13.5px; font-weight: 700; }
       .kn-bk-actions .kn-bk-small { flex: 0 1 auto; padding: 6px 12px; font-size: 12.5px; }
@@ -939,6 +941,9 @@
     palette.setAttribute('role', 'dialog');
     palette.setAttribute('aria-label', 'Konnect Notes');
     palette.tabIndex = -1;
+    // The last box typed in, so focus taken by the page can be handed back.
+    palette.addEventListener('focusin', () => { const mark = markPaletteFocus(); if (mark) state.lastPaletteFocus = mark; });
+    palette.addEventListener('input', () => { const mark = markPaletteFocus(); if (mark) state.lastPaletteFocus = mark; });
     document.body.appendChild(palette);
     state.palette = palette;
     return palette;
@@ -2256,6 +2261,23 @@
     return result;
   }
 
+  /* The agent's choice to have the booking replace whatever is already in
+     Call Notes (earlier notes, attempt lines), remembered between calls. */
+  const REPLACE_NOTES_KEY = 'konnectNotes:replaceCallNotes:v1';
+  function replacesCallNotes() {
+    try { return localStorage.getItem(REPLACE_NOTES_KEY) === '1'; } catch (error) { return false; }
+  }
+  function setReplacesCallNotes(on) {
+    try { localStorage.setItem(REPLACE_NOTES_KEY, on ? '1' : '0'); } catch (error) { /* kept for this page only */ }
+  }
+
+  /* Pure. What is in Call Notes besides this booking's own block. */
+  function otherCallNotes(value, inserted) {
+    let rest = String(value || '');
+    if (inserted && rest.includes(inserted)) rest = rest.replace(inserted, '');
+    return rest.trim();
+  }
+
   function insertBooking(draft, options) {
     const keepOpen = !!(options && options.keepOpen);
     const target = draft.key === INBOUND_KEY ? null : callNotesBox();
@@ -2291,7 +2313,14 @@
     }
     let nextValue = value.slice(0, start) + replacement + value.slice(end);
     const moved = withoutTypedLines(nextValue, draft.typedUsed, text);
-    if (moved !== nextValue) {
+    if (replacesCallNotes() && otherCallNotes(value, previous)) {
+      // The booking is all that stays (Ctrl+Z still brings the rest back).
+      nextValue = text;
+      start = 0;
+      end = value.length;
+      replacement = text;
+      note = '';
+    } else if (moved !== nextValue) {
       // The typed lines now live in the booking, so the originals go and the
       // whole box is replaced in one edit (Ctrl+Z still undoes it).
       nextValue = moved;
@@ -3039,6 +3068,14 @@
         if (normaliseText(dealerBox.options[dealerBox.selectedIndex]?.textContent).toLowerCase() !== wanted.toLowerCase()) return stop(`"${wanted}" is not in the lead's dealer drop down. Nothing was put in the diary.`);
         await new Promise((resolve) => setTimeout(resolve, 400));
       }
+    }
+    // An inbound booking is booked at the dealership chosen for it, whoever
+    // added the lead.
+    const inboundDealer = draft.data.type !== 'national' ? realText(draft.data.inboundDealer) : '';
+    if (inboundDealer && !diaryModal() && !(await putLeadOnDealer(activeLeadPane(), inboundDealer))) {
+      state.bookingStatus = { kind: 'error', text: `The lead is on ${leadDealer() ? dealerLabel(leadDealer()) : 'no dealer'}, but this booking is for ${dealerLabel(inboundDealer)}. Change the lead's dealer, then press again. Nothing was put in the diary.` };
+      renderPalette();
+      return false;
     }
     const blocked = blockedDiaryDealer(leadDealer());
     if (blocked) {
@@ -4560,6 +4597,22 @@
       footer.appendChild(element('div', `kn-bk-status kn-bk-status-${state.bookingStatus.kind}`, state.bookingStatus.text));
     }
     if (draft.data.type === 'national' && draft.key !== INBOUND_KEY) renderNationalDealer(draft, footer);
+    // Shown while Call Notes holds anything besides this booking.
+    const others = draft.key === INBOUND_KEY ? '' : otherCallNotes(callNotesBox()?.value, draft.inserted);
+    if (others || (draft.key !== INBOUND_KEY && replacesCallNotes())) {
+      const replaceRow = element('label', 'kn-bk-replace');
+      const tick = element('input');
+      tick.type = 'checkbox';
+      tick.checked = replacesCallNotes();
+      tick.addEventListener('change', () => { setReplacesCallNotes(tick.checked); renderPalette(); });
+      replaceRow.appendChild(tick);
+      const lines = others ? others.split('\n').filter((line) => line.trim()).length : 0;
+      replaceRow.appendChild(element('span', '', others
+        ? `Replace what is already in Call Notes (${lines} line${lines === 1 ? '' : 's'}) with the booking`
+        : 'Replace what is already in Call Notes with the booking'));
+      replaceRow.title = 'Remembered for your next bookings. Ctrl+Z in Call Notes brings the old text back.';
+      footer.appendChild(replaceRow);
+    }
     const actions = element('div', 'kn-bk-actions');
     const canDiary = draft.key !== INBOUND_KEY;
     const insert = button('Insert into Call Notes', 'kn-primary', () => (canDiary ? insertAndBook(draft) : createInboundBooking(draft)));
@@ -4767,6 +4820,53 @@
     return !!box && normaliseText(selectedText(box)).toLowerCase() === normaliseText(dealer).toLowerCase();
   }
 
+  /* Pure. The same dealership, with or without "Stellantis &You". */
+  function sameDealerName(x, y) {
+    const a = dealerLabel(normaliseText(x)).toLowerCase();
+    return !!a && a === dealerLabel(normaliseText(y)).toLowerCase();
+  }
+
+  /* Puts the lead's dealer drop down on this dealership. True when it is. */
+  async function putLeadOnDealer(pane, dealer) {
+    if (!dealer || sameDealerName(leadDealer(), dealer)) return true;
+    let box = leadDealerSelect();
+    if (box && !isVisible(box) && pane) {
+      await openLeadSection(pane, 'lead');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      box = leadDealerSelect() || box;
+    }
+    if (!box) return false;
+    const offered = Array.from(box.options).map((o) => normaliseText(o.textContent)).find((name) => sameDealerName(name, dealer));
+    if (offered) setLeadControl(box, offered);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return sameDealerName(leadDealer(), dealer);
+  }
+
+  /* An existing customer's new lead starts on the dealer held on their
+     record (their last lead's), so the record is moved to this booking's
+     dealership before the lead is added. Anything that will not save is
+     cancelled; the lead's own dealer is still set after. */
+  async function moveCustomerToDealer(dealer, brand) {
+    let modal = visibleCustomerModal();
+    if (!modal) {
+      const edit = findButtonByClick('a[ng-click^="showCustomerModal"], span[ng-click^="showCustomerModal"]', 'edit customer');
+      if (!edit) return false;
+      edit.click();
+      modal = await waitFor(visibleCustomerModal, 3000);
+    }
+    if (!modal) return false;
+    const cancel = async () => {
+      const button = Array.from(modal.querySelectorAll('button[ng-click="cancel()"]')).filter(isVisible).pop();
+      if (button) { button.click(); await waitFor(() => !modal.isConnected || !isVisible(modal), 3000); }
+    };
+    await waitFor(() => normaliseText(modal.querySelector('input[ng-model="customer.FullName"]')?.value), 1500);
+    if (customerDealerIs(modal, dealer)) { await cancel(); return true; }
+    await setDealerAndBrand(modal, dealer, brand);
+    if (customerDealerIs(modal, dealer) && await saveCustomerModal(modal)) return true;
+    await cancel();
+    return false;
+  }
+
   /* Sets Dealer (if given and not already set) then waits for the Brand list
      that loads for it and picks the brand. Returns the names of the fields set.
      Konnect fills the dealer list a moment after the form opens, so the dealer
@@ -4889,6 +4989,8 @@
       showToast('Could not find the search box');
       return;
     }
+    // Konnect's search can take the caret; it is handed back to the box the
+    // agent moved on to (the name, say) once the search is done.
     const before = searchResultsSnapshot();
     await runKonnectSearch(input, button, query);
     /* If the results did not change, the search was dropped: run it once more. */
@@ -4906,6 +5008,8 @@
       state.bookingStatus = matchesStatus(matches);
       if (state.open && state.view === 'booking') renderPalette();
     }
+    const last = state.lastPaletteFocus;
+    if (last && last.label !== 'Mobile') restorePaletteFocus({ ...last, start: null, end: null });
   }
 
   /* The customers Konnect found, as "Name (Dealer)". One number can belong to
@@ -5092,15 +5196,21 @@
         say('error', 'Choose the dealership for this booking in the Customer step, then press again. This customer is already on Konnect, and their new lead would start on the dealer they had before.');
         return;
       }
+      const alreadyOpen = !!callOutcome();
       // 1. The customer, unless one is already open on the call.
       if (!callOutcome()) {
         if (!realText(inbound.customer.name) || !realText(inbound.customer.mobile)) return stop('add the customer\'s name and mobile in the Customer step first');
         say('ok', 'Creating the customer...');
         if (!(await fillCustomerForm())) return stop('the customer was not saved');
       }
+      const existingCustomer = alreadyOpen;
       inbound.pending = true;
       const outcome = await waitFor(callOutcome, 10000);
       if (!outcome) return stop('the customer\'s call page did not open');
+      if (existingCustomer && wantedDealer) {
+        say('ok', `Moving the customer to ${dealerLabel(wantedDealer)}...`);
+        await moveCustomerToDealer(wantedDealer, brand);
+      }
 
       // 2. Booking Opportunity brings up Add New Lead.
       const current = selectedText(outcome);
@@ -5161,17 +5271,8 @@
       // An existing customer's new lead starts on the dealer Konnect holds
       // for them. The dealership chosen for this booking goes on the lead
       // before the diary opens, as the diary follows the lead's dealer.
-      const sameDealer = (x, y) => dealerLabel(normaliseText(x)).toLowerCase() === dealerLabel(normaliseText(y)).toLowerCase();
-      if (wantedDealer && leadDealer() && !sameDealer(leadDealer(), wantedDealer)) {
-        let dealerBox = leadDealerSelect();
-        if (dealerBox && !isVisible(dealerBox)) { await openLeadSection(pane, 'lead'); await pause(300); dealerBox = leadDealerSelect() || dealerBox; }
-        const offered = dealerBox ? Array.from(dealerBox.options).map((o) => normaliseText(o.textContent)).find((name) => sameDealer(name, wantedDealer)) : '';
-        if (offered) setLeadControl(dealerBox, offered);
-        if (!offered || !sameDealer(dealerBox.options[dealerBox.selectedIndex]?.textContent, wantedDealer)) {
-          return stop(`the lead is on ${dealerLabel(leadDealer())}, not ${dealerLabel(wantedDealer)}: change the lead's dealer, then book the diary`);
-        }
-        await pause(400);
-      }
+      const onWrongDealer = () => `the lead is on ${leadDealer() ? dealerLabel(leadDealer()) : 'no dealer'}, not ${dealerLabel(wantedDealer)}: change the lead's dealer, then press Insert and book diary`;
+      if (wantedDealer && !(await putLeadOnDealer(pane, wantedDealer))) return stop(onWrongDealer());
 
       // 5. The diary is opened and closed once before anything goes in Call Notes.
       inboundSetupHold = true;
@@ -5209,6 +5310,8 @@
       inboundSetupHold = false;
       scanPage();
       if (missed.length) return stop(`the lead is created but these were not set: ${missed.join(', ')}. Set them, then press Insert and book diary`);
+      // Checked again: the diary and the drop downs can put the old one back.
+      if (wantedDealer && !(await putLeadOnDealer(pane, wantedDealer))) return stop(onWrongDealer());
 
       // 7. Notes, the diary booking and the outcome, as on any lead.
       await insertAndBook(currentDraft().key === lead.key ? currentDraft() : lead);
@@ -5371,7 +5474,9 @@
     state.bookingStatus = { kind: 'ok', text: 'Booking carried over from the inbound call.' };
     return {
       key,
-      data: { ...blankBooking(), ...source.data },
+      // The dealership chosen for this booking, so the diary is booked
+      // there even on a lead added by hand.
+      data: { ...blankBooking(), ...source.data, inboundDealer: inbound.dealer || '' },
       leadSeen: {},
       fromLead: {},
       notices: [],
@@ -5511,7 +5616,44 @@
     }
   }
 
+  /* Where the agent is typing in the palette, so a redraw (a search
+     finishing, say) puts them back in the same box at the same place. */
+  function markPaletteFocus() {
+    const palette = state.palette;
+    const active = document.activeElement;
+    if (!palette || !active || !palette.contains(active) || !/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return null;
+    const labelOf = (node) => normaliseText(node.closest('.kn-bk-field')?.querySelector('.kn-bk-label')?.firstChild?.textContent || '');
+    const fields = Array.from(palette.querySelectorAll('input, textarea, select'));
+    const body = palette.querySelector('.kn-body');
+    let start = null;
+    let end = null;
+    try { start = active.selectionStart; end = active.selectionEnd; } catch (error) { /* a select has none */ }
+    return { tag: active.tagName, label: labelOf(active), placeholder: active.placeholder || '', index: fields.indexOf(active), start, end, scroll: body ? body.scrollTop : 0, labelOf };
+  }
+
+  function restorePaletteFocus(mark) {
+    const palette = state.palette;
+    if (!mark || !palette || !state.open) return;
+    if (palette.contains(document.activeElement) && document.activeElement !== palette) return;
+    const fields = Array.from(palette.querySelectorAll('input, textarea, select')).filter((node) => node.tagName === mark.tag);
+    const target = (mark.label && fields.find((node) => mark.labelOf(node) === mark.label && (node.placeholder || '') === mark.placeholder)) ||
+      (!mark.label && fields.find((node) => (node.placeholder || '') === mark.placeholder && Array.from(palette.querySelectorAll('input, textarea, select')).indexOf(node) === mark.index)) || null;
+    if (!target || !isVisible(target)) return;
+    const body = palette.querySelector('.kn-body');
+    if (body) body.scrollTop = mark.scroll;
+    target.focus({ preventScroll: true });
+    const at = mark.start == null ? (target.value || '').length : Math.min(mark.start, target.value.length);
+    const to = mark.start == null || mark.end == null ? at : Math.min(mark.end, target.value.length);
+    try { target.setSelectionRange(at, to); } catch (error) { /* not a text box */ }
+  }
+
   function renderPalette() {
+    const mark = markPaletteFocus();
+    drawPalette();
+    restorePaletteFocus(mark);
+  }
+
+  function drawPalette() {
     const palette = ensurePalette();
     palette.textContent = '';
     palette.classList.toggle('kn-open', state.open);
@@ -6352,6 +6494,7 @@
   KN.scanPage = scanPage;
   KN.findTopEmail = findTopEmail;
   KN.state = state;
+  KN.renderPalette = renderPalette;
   KN.currentDraft = currentDraft;
   KN.writeBookingToLead = writeBookingToLead;
   KN.openBooking = openBooking;

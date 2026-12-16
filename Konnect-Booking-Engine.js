@@ -17,7 +17,7 @@
        - Same make, different models: "Peugeot 3008 and 2008"
      No UI and no page access: pure input -> output, so it can be tested. */
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
 
   const PRIORITY_LINES = [
     '*** PRIORITY ACCEPTANCE REQUIRED ***',
@@ -726,8 +726,92 @@
 
   /* ---------- notes ---------- */
 
+  /* Common misspellings and call-note shorthand, written out in full. Whole
+     words only, so a word that only contains one is left alone. Kept to
+     ones that cannot mean anything else in a booking note. */
+  const NOTE_WORDS = {
+    // Spelling
+    recieve: 'receive', recieved: 'received', beleive: 'believe', definately: 'definitely', definatly: 'definitely',
+    seperate: 'separate', tommorow: 'tomorrow', tomorow: 'tomorrow', tommorrow: 'tomorrow', tmrw: 'tomorrow', tmw: 'tomorrow',
+    '2moro': 'tomorrow', '2morrow': 'tomorrow', untill: 'until', occured: 'occurred', accomodate: 'accommodate',
+    apparantly: 'apparently', availible: 'available', availabe: 'available', avaliable: 'available', avalible: 'available',
+    intrested: 'interested', interrested: 'interested', interseted: 'interested', intersted: 'interested', intrest: 'interest',
+    finace: 'finance', finanace: 'finance', finacne: 'finance', financ: 'finance', milage: 'mileage', deposite: 'deposit',
+    apointment: 'appointment', appoinment: 'appointment', appointmnet: 'appointment', appontment: 'appointment',
+    enquirey: 'enquiry', enquiery: 'enquiry', vehical: 'vehicle', vechile: 'vehicle', vehicel: 'vehicle', vehcile: 'vehicle', vehicule: 'vehicle',
+    exchnage: 'exchange', excahnge: 'exchange', exhange: 'exchange', prefered: 'preferred', buisness: 'business',
+    wich: 'which', teh: 'the', adn: 'and', thier: 'their', becuase: 'because', becasue: 'because', beacuse: 'because',
+    automtic: 'automatic', automaitc: 'automatic', manuel: 'manual', diesal: 'diesel', diesals: 'diesels', deisel: 'diesel', desiel: 'diesel', vehicals: 'vehicles', vechiles: 'vehicles',
+    hybird: 'hybrid', electirc: 'electric', elecric: 'electric', wiht: 'with', waht: 'what', jsut: 'just', knwo: 'know',
+    alot: 'a lot', color: 'colour', colors: 'colours', licence: 'licence', license: 'licence', convertable: 'convertible',
+    garantee: 'guarantee', gaurantee: 'guarantee', warrenty: 'warranty', warrantee: 'warranty', insurence: 'insurance',
+    // Missing apostrophes
+    dont: 'don\'t', doesnt: 'doesn\'t', dosent: 'doesn\'t', didnt: 'didn\'t', cant: 'can\'t', wont: 'won\'t', isnt: 'isn\'t',
+    wasnt: 'wasn\'t', hasnt: 'hasn\'t', havent: 'haven\'t', wouldnt: 'wouldn\'t', couldnt: 'couldn\'t', shouldnt: 'shouldn\'t',
+    arent: 'aren\'t', theyre: 'they\'re', theyve: 'they\'ve', thats: 'that\'s', whats: 'what\'s', youre: 'you\'re',
+    im: 'I\'m', ive: 'I\'ve', i: 'I',
+    // Shorthand
+    cust: 'customer', custs: 'customers', 'w/': 'with', 'w/o': 'without', b4: 'before', bc: 'because', cos: 'because', coz: 'because',
+    pls: 'please', plz: 'please', thx: 'thanks', thnx: 'thanks', appt: 'appointment', appts: 'appointments', appnt: 'appointment',
+    td: 'test drive', tds: 'test drives', fin: 'finance', dep: 'deposit', mnth: 'month', mth: 'month', mnths: 'months', mths: 'months',
+    yr: 'year', yrs: 'years', wk: 'week', wks: 'weeks', wknd: 'weekend', approx: 'approximately', msg: 'message', vm: 'voicemail',
+    cb: 'call back', lkg: 'looking', lkng: 'looking', poss: 'possibly', prob: 'probably', def: 'definitely', abt: 'about',
+    thru: 'through', tho: 'though', ppl: 'people', hubby: 'husband', auto: 'automatic', docs: 'documents', val: 'valuation',
+    vals: 'valuations', fig: 'figure', figs: 'figures', 'o/s': 'outstanding', 'p/x': 'part exchange', partex: 'part exchange',
+    asap: 'ASAP', ok: 'OK', ulez: 'ULEZ', neg: 'negative', eq: 'equity', reqd: 'required', req: 'request', reqs: 'requests',
+    convo: 'conversation', info: 'information', num: 'number', no: 'no', tel: 'phone'
+  };
+  // Sorted longest first, so "w/o" is tried before "w/".
+  const NOTE_WORD_KEYS = Object.keys(NOTE_WORDS).filter((k) => NOTE_WORDS[k] !== k).sort((a, b) => b.length - a.length);
+  const NOTE_WORD_RX = new RegExp(`(^|[\\s(,;:"'])(${NOTE_WORD_KEYS.map((k) => k.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')).join('|')})(?=$|[\\s),.;:!?"'])`, 'gi');
+
+  function thousands(n) {
+    return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  /* Pure. A typed note in plain, full English: spelling, shorthand, money
+     ("2k dep" -> "£2,000 deposit", "300pm" -> "£300 per month") and
+     spacing. Times ("2pm") and anything not recognised are left as typed. */
+  function tidyNote(value) {
+    let text = clean(value);
+    if (!text) return '';
+    // Money and mileage first, while the shorthand is still there.
+    text = text.replace(/£\s?(\d+(?:\.\d+)?)\s?k\b/gi, (m, n) => `£${thousands(parseFloat(n) * 1000)}`);
+    text = text.replace(/\b(\d+(?:\.\d+)?)\s?k\s+(dep|deposit|budget|max|maximum|cash|settlement|finance|fin|to spend|outstanding|o\/s)\b/gi,
+      (m, n, word) => `£${thousands(parseFloat(n) * 1000)} ${word}`);
+    text = text.replace(/\b(budget|deposit|dep|finance|fin|settlement|approx|approximately|around|about|roughly|up to|under|over|max|maximum|spend|outstanding|o\/s|owes|owe|owing|cash|between|and|to)\s+(of\s+)?(\d+(?:\.\d+)?)\s?k\b(?!\s*miles?)/gi,
+      (m, word, of, n) => `${word} ${of || ''}£${thousands(parseFloat(n) * 1000)}`);
+    text = text.replace(/\b(\d+(?:\.\d+)?)\s?k\s*(miles?)\b/gi, (m, n, miles) => `${thousands(parseFloat(n) * 1000)} ${miles.toLowerCase()}`);
+    text = text.replace(/(£)?(?<![:.\d])\b(\d[\d,]*(?:\.\d{1,2})?)\s?(pm|p\/m|pcm|a month|per month|p\/month|monthly)\b/gi, (m, pound, n, unit) => {
+      const amount = parseFloat(n.replace(/,/g, ''));
+      // "2pm" is a time: a monthly figure under 25 is taken as one.
+      if (!pound && /^pm$/i.test(unit) && !(amount >= 25)) return m;
+      return `£${n} per month`;
+    });
+    text = text.replace(NOTE_WORD_RX, (m, lead, word) => {
+      const full = NOTE_WORDS[word.toLowerCase()];
+      if (full == null) return m;
+      const upper = word.charAt(0) === word.charAt(0).toUpperCase() && /[a-z]/i.test(word.charAt(0)) && full.charAt(0) !== full.charAt(0).toUpperCase();
+      return lead + (upper ? full.charAt(0).toUpperCase() + full.slice(1) : full);
+    });
+    // Text speak for "for" and "to", only before words that make it clear.
+    text = text
+      .replace(/([a-z])\s+4\s+(a|an|the|him|her|them|his|their|my|your|it|me|us|this|that|some|more|less|cash|finance|now)\b/gi, '$1 for $2')
+      .replace(/([a-z])\s+2\s+(the|be|see|come|go|get|buy|do|have|look|view|discuss|speak|talk|book|bring|call|pick|collect|change|sell|test|drive)\b/gi, '$1 to $2')
+      // A typed "px" in a sentence reads as part exchange, but not the "PX:" label.
+      .replace(/\bpx\b(?!\s*:)/gi, 'part exchange');
+    text = text
+      .replace(/\b(\w+)\s+\1\b/gi, (m, a) => (/^\d+$/.test(a) ? m : a))
+      .replace(/\s+([,.;:!?])/g, '$1')
+      .replace(/([,;])(?=[^\s\d])/g, '$1 ')
+      .replace(/([.!?])\s+([a-z])/g, (m, stop, letter) => `${stop} ${letter.toUpperCase()}`)
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    return text;
+  }
+
   function noteLine(text) {
-    const line = stripFullStop(clean(text));
+    const line = stripFullStop(tidyNote(text));
     if (!line) return '';
     if (/^(PX|Vehicle):/i.test(line)) return line;
     if (/^-/.test(line)) return `-${capitalFirst(line.replace(/^-+\s*/, ''))}`;
@@ -951,6 +1035,7 @@
     normaliseMileage,
     splitMakeModel,
     isPlaceholder,
-    hasVehicleDetails
+    hasVehicleDetails,
+    tidyNote
   };
 });
