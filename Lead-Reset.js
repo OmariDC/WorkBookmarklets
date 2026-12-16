@@ -762,6 +762,7 @@ check('decisions older than 12 hours are dropped', freshDecisions([{ at: '2026-1
 check('decisions are capped at the newest 300', [freshDecisions(Array.from({ length: 305 }, (_, i) => ({ at: '2026-11-11T09:00:00Z', name: String(i) })), dNow).length, freshDecisions(Array.from({ length: 305 }, (_, i) => ({ at: '2026-11-11T09:00:00Z', name: String(i) })), dNow)[0].name], [300, '5']);
 check('a Done row has no step and keeps what was confirmed', decisionRow('pc', { name: 'Jo Example', shorthand: 'cad', reason: 'Actioned by dealership' }, 'Done', 'Press Finished', ['Said this is the right customer', 'Said this is the right customer'], '', 'T'), { at: 'T', run: 'Post Closure', name: 'Jo Example', detail: 'CAD · Actioned by dealership', outcome: 'Done', step: '', why: 'Said this is the right customer' });
 check('a Skipped row has the step and the typed reason', decisionRow('batch', { name: 'Jo Example', campaign: 'Vauxhall - Enquiry - Used' }, 'Skipped', 'Check before parking', [], ' already rang in ', 'T'), { at: 'T', run: 'Re setup', name: 'Jo Example', detail: 'Vauxhall - Enquiry - Used', outcome: 'Skipped', step: 'Check before parking', why: 'already rang in' });
+check('a National Email Only lead is found by its dealer or campaign', [isNationalEmailOnly({ CampaignName: 'Vauxhall - Enquiry - Used', SalesLead: { DealerName: 'Stellantis &You National Used Cars' } }, {}), isNationalEmailOnly({ CampaignName: 'National - Enquiry' }, {}), isNationalEmailOnly({ CampaignName: 'Fiat - Enquiry', SalesLead: { DealerName: 'Example Motors' } }, { campaign: 'Fiat - Enquiry' })], [true, true, false]);
 check('Available until the last Email Only lead', [statusAfterEmailOnly(2), statusAfterEmailOnly(0)], ['Available', 'Shift Start']);
 // Send through to the dealership.
 const planOf = (sub) => { const p = sendThroughPlan(sub); return [p.stop, p.outcome, p.recommend].join('|'); };
@@ -2030,16 +2031,43 @@ throw new NeedsYou(`The EO note in Call Notes has ${note.found}, but the assigne
 throw new NeedsYou(`The EO note in Call Notes has no email address. Add ${lead.email || 'the customer\'s email'} after "EMAIL ONLY LEAD:" yourself.`, { carryOnLabel: 'Added it, check again', onConfirm: () => {} });
 }
 
+// Pure. A National lead (sent to a National dealership, or on a National
+// campaign) is not worked as an Email Only: it is parked untouched.
+function isNationalEmailOnly(activity, lead) {
+const lead_ = (activity && activity.SalesLead) || {};
+return [lead_.DealerName, activity && activity.CampaignName, lead && lead.campaign].some((t) => /national/i.test(String(t || '')));
+}
+
+// Parks a National lead with nothing on it changed: the call outcome is
+// already back to (Select a Call Outcome).
+async function parkIfNational(ctx, lead) {
+if (!isNationalEmailOnly(ctx.activity, lead)) return 'Not a National lead';
+await setNextStatus(statusAfterEmailOnly(ctx.leftAfterThis));
+await sleep(150);
+const park = byText(document, 'button[ng-click^="completeCall(true"]', /^park it$/i)[0];
+if (!park) throw new NeedsYou('This is a National lead, so it is not worked here. Press Park It yourself.', { carryOnLabel: 'Parked it, carry on', onConfirm: () => { ctx.national = true; state.stepIndex++; } });
+park.click();
+if (!await waitFor(() => !onCallPage(), 15000)) throw new NeedsYou('This National lead did not park. Park it yourself.', { carryOnLabel: 'Parked it, carry on', onConfirm: () => { ctx.national = true; state.stepIndex++; } });
+ctx.national = true;
+return 'National lead: skipped and parked, nothing on it changed';
+}
+
+// The steps after the National check do nothing once it has parked the lead.
+const unlessNational = (step) => ({ ...step, run: (ctx, lead) => (ctx && ctx.national ? '' : step.run(ctx, lead)) });
+
 const EMAIL_ONLY_RUN = [
 { label: 'Press Reject (opens it without dialling)', run: rejectPresented },
 { label: 'Call outcome back to (Select a Call Outcome)', run: () => chooseCallOutcome(OUTCOME_NONE) },
 { label: 'Find the Email Only lead', run: findEmailOnlyLead },
+{ label: 'Park it if it is a National lead', run: parkIfNational },
+...[
 { label: 'Call outcome: Update Outcomes', run: () => chooseCallOutcome(OUTCOME_UPDATE_ONLY) },
 { label: 'Write EO in Call Notes', run: writeEmailOnlyNote },
 { label: 'Lead outcome: Customer Hub Team > Ongoing > Email Only Lead', run: (ctx) => setLeadOutcome(ctx.activity, EMAIL_ONLY_OUTCOME_PATH) },
 { label: 'Next status', run: (ctx) => setNextStatus(statusAfterEmailOnly(ctx.leftAfterThis)) },
 { label: 'Check before Finished', run: reviewBeforeFinish },
 { label: 'Press Finished', run: pressFinished }
+].map(unlessNational)
 ];
 
 // The customer may have other open leads: a Post Closure lead is never the
@@ -2669,8 +2697,9 @@ continue;
 state.deskLead = lead;
 state.ctx = { log: addLog, settings, leftAfterThis: left().length - 1 };
 addLog(`Started ${lead.name}`);
-const outcome = await runLeadSteps(lead, run.steps);
+let outcome = await runLeadSteps(lead, run.steps);
 if (!outcome) break;
+if (outcome === 'Done' && state.ctx && state.ctx.national) outcome = 'Parked (National)';
 progress[mode][lead.key] = outcome;
 saveDeskProgress(progress);
 state.deskCount.done++;
