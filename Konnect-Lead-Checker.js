@@ -6585,6 +6585,151 @@ if (failures.length > 0) console.error('KonnectLeadChecker evaluate-national sel
 else console.info('KonnectLeadChecker evaluate-national self-test passed');
 });
 
+// Pure parts of Remove from diary (the page side is with the link code
+// below), here so their self-test runs with the others.
+const DIARY_HASH = '#/vipEventDiary';
+const DIARY_MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const DIARY_WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const DIARY_TITLES = /^(?:(?:mr|mrs|miss|ms|mx|dr|prof|sir|lady|rev)\.?\s+)+/i;
+// A button in Konnect's own "are you sure" window that goes ahead. A bare
+// "Cancel" closes such a window, so it is never one of these.
+const DIARY_GO_AHEAD = /^(yes|ok|okay|confirm|continue|submit|yes,?\s+cancel(\s+it|\s+the\s+appointment|\s+appointment)?|cancel(\s+the)?\s+appointment)$/i;
+
+// Pure. Text compared without case, punctuation or "&".
+function diaryKeyText(value) {
+return String(value == null ? '' : value).toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function diaryDealerKey(value) {
+return diaryKeyText(value).replace(/^stellantis and you /, '');
+}
+
+// Pure. The one entry in the Diary's dealer list that is the booking's
+// dealer: the lead's own dealer name first, then the sheet's short one.
+// -1 when none fits or more than one does.
+function pickDiaryDealer(names, wanted) {
+const full = names.map(diaryKeyText);
+const short = names.map(diaryDealerKey);
+for (const want of wanted.map((w) => String(w == null ? '' : w).trim()).filter(Boolean)) {
+for (const [list, key] of [[full, diaryKeyText(want)], [short, diaryDealerKey(want)]]) {
+if (!key) continue;
+const hits = list.map((k, i) => (k === key ? i : -1)).filter((i) => i >= 0);
+if (hits.length === 1) return hits[0];
+if (hits.length > 1) return -1;
+}
+}
+return -1;
+}
+
+// Pure. Whether the name on a diary box ("Mr J Example") is the booked
+// customer ("Jo Example"): the same surname and, where both give one, the
+// same first initial.
+function diaryNameMatches(shown, booked) {
+// Hyphens and apostrophes stay, so Smith-Jones is not taken for Jones.
+const words = (value) => String(value == null ? '' : value).trim().replace(DIARY_TITLES, '').toLowerCase().replace(/[^a-z0-9'-]+/g, ' ').split(' ').filter(Boolean);
+const a = words(shown);
+const b = words(booked);
+if (!a.length || !b.length || a[a.length - 1] !== b[b.length - 1]) return false;
+return !(a.length > 1 && b.length > 1 && a[0][0] !== b[0][0]);
+}
+
+// Pure. The day the Diary's date button shows ("Monday Dec 14th").
+function diaryShownDay(text) {
+const m = String(text || '').toLowerCase().match(/([a-z]+)\s+([a-z]{3})[a-z]*\s+(\d{1,2})/);
+if (!m) return null;
+const month = DIARY_MONTHS.indexOf(m[2]) + 1;
+const weekday = DIARY_WEEKDAYS.findIndex((d) => d.startsWith(m[1].slice(0, 3)));
+return month ? { weekday, month, day: Number(m[3]) } : null;
+}
+
+// Pure. Whether the date button shows the booked day. The weekday must
+// agree too, which tells one year from the next.
+function diaryShowsDay(text, year, month, day) {
+const shown = diaryShownDay(text);
+if (!shown) return false;
+return shown.month === month && shown.day === day && shown.weekday === new Date(year, month - 1, day).getDay();
+}
+
+// Pure. "face to face" from a box's title such as "Mr J Example: Face To
+// Face Appointment (From Contact Centre)".
+function diaryTitleType(title) {
+const m = String(title || '').match(/:\s*(.+?)\s+appointment\b/i);
+return m ? diaryKeyText(m[1]) : '';
+}
+
+// Pure. "Mon 14 Dec", for messages.
+function diaryDayLabel(year, month, day) {
+const d = new Date(year, month - 1, day);
+return `${DIARY_WEEKDAYS[d.getDay()].slice(0, 1).toUpperCase()}${DIARY_WEEKDAYS[d.getDay()].slice(1, 3)} ${day} ${DIARY_MONTHS[month - 1].slice(0, 1).toUpperCase()}${DIARY_MONTHS[month - 1].slice(1)}`;
+}
+
+// Pure. Which box in the Diary is the booking. The dealer and day are
+// already right; the time and name must match and leave exactly one. The
+// appointment number, the person it is with and its type only choose
+// between look-alikes at that time. { pick } or { error, ... }.
+function pickDiaryAppointment(boxes, booking) {
+const named = boxes.filter((b) => diaryNameMatches(b.name, booking.fullName || booking.name));
+let hits = named.filter((b) => b.time === booking.time);
+const narrow = (keep) => { if (hits.length > 1) { const fewer = hits.filter(keep); if (fewer.length) hits = fewer; } };
+if (booking.appointmentId) narrow((b) => b.diaryId === String(booking.appointmentId));
+if (booking.person) narrow((b) => diaryKeyText(b.person) === diaryKeyText(booking.person));
+if (booking.type) narrow((b) => !!b.type && b.type === diaryKeyText(booking.type));
+if (hits.length === 1) return { pick: hits[0] };
+if (hits.length > 1) return { error: 'several', count: hits.length };
+return { error: 'none', elsewhere: Array.from(new Set(named.map((b) => b.time).filter(Boolean))) };
+}
+
+// Pure. The booking as SLA Manager sends it, checked and tidied, or a
+// reason it cannot be looked for.
+function diaryBookingFrom(given) {
+const g = given && typeof given === 'object' ? given : {};
+const text = (name) => String(g[name] == null ? '' : g[name]).replace(/[\t\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+const year = Number(g.year);
+const month = Number(g.month);
+const day = Number(g.day);
+const time = text('time').match(/^(\d{1,2}):(\d{2})$/);
+const booking = { name: text('name'), fullName: text('fullName'), dealer: text('dealer'), diaryDealer: text('diaryDealer'), person: text('person'), type: text('type'), appointmentId: text('appointmentId'), year, month, day, time: time ? `${time[1].padStart(2, '0')}:${time[2]}` : '' };
+if (!booking.name && !booking.fullName) return { error: 'No customer was given.' };
+if (!booking.dealer && !booking.diaryDealer) return { error: 'No dealership was given.' };
+const date = new Date(year, month - 1, day);
+if (!(year > 2000 && date.getMonth() === month - 1 && date.getDate() === day)) return { error: 'No appointment day was given.' };
+if (!booking.time) return { error: 'No appointment time was given.' };
+return { booking };
+}
+
+runSelfTest('diaryRemovalSelfTest', function diaryRemovalSelfTest() {
+const failures = [];
+const check = (label, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) failures.push(`${label}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); };
+const dealers = ['National Dealer', 'Stellantis &You National Used Cars', 'Birmingham Central', 'Preston', 'Sale', 'Sheffield'];
+check('the short sheet name finds the dealer', pickDiaryDealer(dealers, ['', 'Preston']), 3);
+check('the lead\'s full name finds it too', pickDiaryDealer(dealers, ['Stellantis &You Preston', 'Preston']), 3);
+check('Sale is not taken from a longer name', [pickDiaryDealer(dealers, ['Sale']), pickDiaryDealer(['Sale Central', 'Salem'], ['Sale'])], [4, -1]);
+check('a National dealer by its full name', pickDiaryDealer(dealers, ['Stellantis & You National Used Cars', '']), 1);
+check('no dealer, or two the same, finds none', [pickDiaryDealer(dealers, ['Crawley']), pickDiaryDealer(['Preston', 'Preston'], ['Preston']), pickDiaryDealer(dealers, ['', ''])], [-1, -1, -1]);
+check('title and initial against the full name', diaryNameMatches('Mr J Example', 'Jo Example'), true);
+check('a different initial or surname is not the customer', [diaryNameMatches('Mrs K Example', 'Jo Example'), diaryNameMatches('Mr J Examples', 'Jo Example')], [false, false]);
+check('a surname alone, and a double-barrelled one', [diaryNameMatches('Example', 'Mr Jo Example'), diaryNameMatches('Ms A Smith-Jones', 'Anna Smith-Jones'), diaryNameMatches('Ms A Smith-Jones', 'Anna Jones')], [true, true, false]);
+check('no name never matches', [diaryNameMatches('', 'Jo Example'), diaryNameMatches('Mr J Example', '')], [false, false]);
+check('the date button is read', diaryShownDay('Monday Dec 14th'), { weekday: 1, month: 12, day: 14 });
+check('the right day, weekday included', [diaryShowsDay('Monday Dec 14th', 2026, 12, 14), diaryShowsDay('Monday Dec 14th', 2027, 12, 14), diaryShowsDay('Tuesday Dec 15th', 2026, 12, 14), diaryShowsDay('', 2026, 12, 14)], [true, false, false, false]);
+check('the type from a box title', [diaryTitleType('Mr J Example: Phone Call Appointment (From Contact Centre)'), diaryTitleType('Mr J Example')], ['phone call', '']);
+check('a day for messages', diaryDayLabel(2027, 1, 5), 'Tue 5 Jan');
+const box = (over) => Object.assign({ name: 'Mr J Example', time: '14:00', person: 'Sam Tester', type: 'face to face', diaryId: '9001' }, over);
+const booking = { name: 'Jo Example', fullName: 'Mr Jo Example', time: '14:00', person: 'Sam Tester', type: 'Face To Face', appointmentId: '' };
+check('the one at that time with that name', (pickDiaryAppointment([box({ time: '13:00', diaryId: '1' }), box({}), box({ name: 'Mrs K Example', diaryId: '2' })], booking).pick || {}).diaryId, '9001');
+check('two look-alikes told apart by the person', (pickDiaryAppointment([box({ person: 'Alex Other', diaryId: '3' }), box({})], booking).pick || {}).diaryId, '9001');
+check('or by the appointment number', (pickDiaryAppointment([box({ diaryId: '3' }), box({ diaryId: '4' })], { ...booking, appointmentId: '4' }).pick || {}).diaryId, '4');
+check('two that cannot be told apart are refused', pickDiaryAppointment([box({ diaryId: '3' }), box({ diaryId: '4' })], booking), { error: 'several', count: 2 });
+check('a number that fits neither does not choose', pickDiaryAppointment([box({ diaryId: '3' }), box({ diaryId: '4' })], { ...booking, appointmentId: '5' }).error, 'several');
+check('not at that time: says where it is', pickDiaryAppointment([box({ time: '15:00' }), box({ time: '15:00', diaryId: '7' })], booking), { error: 'none', elsewhere: ['15:00'] });
+check('nobody with that name', pickDiaryAppointment([box({ name: 'Mr A Nother' })], booking), { error: 'none', elsewhere: [] });
+check('a different person alone does not refuse the only match', (pickDiaryAppointment([box({ person: 'Alex Other' })], booking).pick || {}).person, 'Alex Other');
+check('never a bare Cancel as the go-ahead', ['Yes', 'OK', 'Confirm', 'Cancel Appointment', 'Yes, cancel it', 'Cancel', 'No', 'Close'].map((t) => DIARY_GO_AHEAD.test(t)), [true, true, true, true, true, false, false, false]);
+check('a booking from SLA Manager is tidied', diaryBookingFrom({ name: ' Jo  Example ', dealer: 'Preston', year: 2026, month: 12, day: 14, time: '9:30' }).booking.time, '09:30');
+check('and refused without what it needs', ['name', 'dealer', 'day', 'time'].map((gap) => diaryBookingFrom(Object.assign({ name: 'Jo Example', dealer: 'Preston', year: 2026, month: 12, day: 14, time: '14:00' }, gap === 'day' ? { day: 32 } : { [gap]: '' })).error), ['No customer was given.', 'No dealership was given.', 'No appointment day was given.', 'No appointment time was given.']);
+if (failures.length) console.error('KonnectLeadChecker diary-removal self-test FAILED:\n' + failures.join('\n'));
+else console.info('KonnectLeadChecker diary-removal self-test passed');
+});
+
 const KLC_NAV_ITEM_ID = '_klcNavItem';
 const KLC_BADGE_ID = '_klcBadge';
 
@@ -7364,6 +7509,412 @@ const no = (text) => answer({ ok: false, found: false, appointment: false, outco
 if (!row || !fields.some(Boolean)) { no('No customer was given to check.'); return; }
 if (isNaN(Date.parse(String(data.since || '')))) { no('No booking time was given to check.'); return; }
 verifyBooking(row, String(data.since)).then(answer, () => no(`${row.name || 'The customer'} could not be checked: the tool hit an error.`));
+}
+
+// ===================================================================
+// REMOVE FROM DIARY
+// SLA Manager asks in two steps. "find" opens the Diary on the booking's
+// dealer and day and works out which appointment is the booking, pressing
+// nothing. "cancel" finds it again, checks it is the same appointment and
+// that the actions window opened for it, and only then presses Cancel
+// Appointment.
+// ===================================================================
+
+
+function diaryText(el) {
+return String((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
+}
+function diaryScope(el) {
+try { return (window.angular && angular.element(el).scope()) || null; } catch (error) { return null; }
+}
+async function pollFor(test, timeout, every = 150) {
+const end = Date.now() + pageLimit(timeout);
+for (;;) {
+let value = null;
+try { value = test(); } catch (error) { value = null; }
+if (value) return value;
+if (Date.now() >= end || onLoginPage()) return null;
+await sleep(every);
+}
+}
+
+function diaryDateButton() {
+return Array.from(document.querySelectorAll('button[ng-click="openStartDate($event)"]')).find(isVisible) || null;
+}
+function diaryDealerItems() {
+return Array.from(document.querySelectorAll('li[ng-click="dealerSelected(dealer)"]'));
+}
+// The words around the Diary's dealer list that are not in the list: its
+// button, which says "Select Dealer" or the dealer chosen.
+function diaryDealerButtonTexts() {
+const items = diaryDealerItems();
+const list = items[0] && items[0].parentElement;
+const box = list && list.parentElement;
+if (!box) return [];
+const texts = [];
+const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+const text = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+if (text && !list.contains(node) && isVisible(node.parentElement)) texts.push(text);
+}
+return texts;
+}
+function diaryOnDealer(name) {
+const key = diaryKeyText(name);
+return diaryDealerButtonTexts().some((t) => diaryKeyText(t) === key);
+}
+function diarySlotCells() {
+const table = Array.from(document.querySelectorAll('table')).find((t) => t.querySelector('td[ng-click^="SelectTimeSlot"]'));
+return table ? Array.from(table.querySelectorAll('td[ng-click^="SelectTimeSlot"]')) : [];
+}
+// Waits until the Diary's boxes have been on screen unchanged for a moment.
+// After a change of dealer or day the boxes from before must go first, so
+// the old day is never read as the new one.
+async function diaryWaitLoaded(oldCell, mustReload) {
+if (oldCell) {
+const gone = await pollFor(() => !oldCell.isConnected, mustReload ? 10000 : 6000);
+if (!gone && mustReload) return false;
+}
+let last = '';
+let steady = 0;
+return !!(await pollFor(() => {
+const cells = diarySlotCells();
+const now = `${cells.length}|${diaryText(cells[0])}|${diaryText(cells[cells.length - 1])}`;
+steady = cells.length && now === last ? steady + 1 : 0;
+last = now;
+return steady >= 6;
+}, 15000));
+}
+
+async function diaryOpenPage() {
+if (!/^#\/vipEventDiary/i.test(location.hash)) location.hash = DIARY_HASH;
+return !!(await pollFor(() => diaryDateButton() && diaryDealerItems().length, 15000));
+}
+
+async function diaryChooseDealer(booking) {
+const items = diaryDealerItems();
+const names = items.map(diaryText);
+const at = pickDiaryDealer(names, [booking.diaryDealer, booking.dealer]);
+const label = booking.dealer || booking.diaryDealer;
+if (at < 0) return { error: `${label} was not found in the Diary's dealer list on Konnect Live` };
+const name = names[at];
+if (diaryOnDealer(name)) return { name, changed: false };
+const list = items[at].parentElement;
+const box = list.parentElement;
+const toggle = Array.from(box.querySelectorAll('[uib-dropdown-toggle], [dropdown-toggle], .dropdown-toggle, button, span, a'))
+.find((el) => !list.contains(el) && isVisible(el));
+if (toggle) toggle.click();
+await pollFor(() => isVisible(items[at]), 1500);
+const oldCell = diarySlotCells()[0] || null;
+(items[at].querySelector('a') || items[at]).click();
+if (!(await pollFor(() => diaryOnDealer(name), 8000))) return { error: `the Diary would not change to ${name}` };
+if (!(await diaryWaitLoaded(oldCell, !!oldCell))) return { error: `the ${name} diary did not load` };
+return { name, changed: true };
+}
+
+// The date picker first, as the owner uses it; a day at a time with
+// Previous Day and Next Day if that fails.
+async function diaryChooseDay(booking) {
+const { year, month, day } = booking;
+const right = () => { const b = diaryDateButton(); return !!b && diaryShowsDay(diaryText(b), year, month, day); };
+if (right()) return { changed: false };
+const oldCell = diarySlotCells()[0] || null;
+const titleText = () => diaryText(Array.from(document.querySelectorAll('button[id$="-title"], button[ng-click="toggleMode()"], .uib-title')).find(isVisible));
+const picked = async () => {
+diaryDateButton().click();
+if (!(await pollFor(titleText, 3000))) return false;
+const target = year * 12 + month - 1;
+for (let step = 0; step < 24; step += 1) {
+const m = titleText().match(/([A-Za-z]+)\s+(\d{4})/);
+if (!m) return false;
+const shown = Number(m[2]) * 12 + DIARY_MONTHS.indexOf(m[1].slice(0, 3).toLowerCase());
+if (shown === target) break;
+const forward = shown < target;
+const move = Array.from(document.querySelectorAll(forward ? 'button[ng-click="move(1)"], button.uib-right' : 'button[ng-click="move(-1)"], button.uib-left')).find(isVisible);
+if (!move) return false;
+move.click();
+await pollFor(() => titleText() && !titleText().includes(m[0]), 1500);
+}
+const button = Array.from(document.querySelectorAll('button[ng-click="select(dt.date)"]')).find((b) => isVisible(b) && !b.disabled
+&& !b.querySelector('.text-muted') && Number(diaryText(b)) === day);
+if (!button) return false;
+button.click();
+return !!(await pollFor(right, 5000));
+};
+let ok = false;
+try { ok = await picked(); } catch (error) { ok = false; }
+if (!ok) {
+const close = Array.from(document.querySelectorAll('button[ng-click="close($event)"]')).find(isVisible);
+if (close) close.click();
+// A day at a time, at most two months either way.
+const shownDate = () => {
+const shown = diaryShownDay(diaryText(diaryDateButton()));
+if (!shown) return null;
+return [year - 1, year, year + 1].map((y) => new Date(y, shown.month - 1, shown.day))
+.filter((d) => d.getDay() === shown.weekday)
+.sort((a, b) => Math.abs(a - new Date(year, month - 1, day)) - Math.abs(b - new Date(year, month - 1, day)))[0] || null;
+};
+const from = shownDate();
+const steps = from ? Math.round((new Date(year, month - 1, day) - from) / 86400000) : NaN;
+if (!Number.isFinite(steps) || Math.abs(steps) > 62) return { error: `the Diary would not change to ${diaryDayLabel(year, month, day)}` };
+const selector = steps > 0 ? 'button[ng-click="GetNextDayData()"]' : 'button[ng-click="GetPreviousDayData()"]';
+for (let i = 0; i < Math.abs(steps); i += 1) {
+const before = diaryText(diaryDateButton());
+const button = Array.from(document.querySelectorAll(selector)).find(isVisible);
+if (!button) break;
+button.click();
+if (!(await pollFor(() => diaryText(diaryDateButton()) !== before, 5000))) break;
+}
+if (!right()) return { error: `the Diary would not change to ${diaryDayLabel(year, month, day)}` };
+}
+if (!(await diaryWaitLoaded(oldCell, !!oldCell))) return { error: `the Diary did not load for ${diaryDayLabel(year, month, day)}` };
+return { changed: true };
+}
+
+// Each named box in the Diary: who, when, with whom and Konnect's own
+// appointment number where the page gives it.
+function diaryReadBoxes() {
+const table = Array.from(document.querySelectorAll('table')).find((t) => t.querySelector('td[ng-click^="SelectTimeSlot"]'));
+if (!table) return [];
+const headRow = Array.from(table.querySelectorAll('tr')).find((tr) => Array.from(tr.children).some((th) => th.tagName === 'TH' && /^\d{1,2}:\d{2}$/.test(diaryText(th))));
+if (!headRow) return [];
+const heads = Array.from(headRow.children);
+const starts = [];
+heads.reduce((col, th) => { starts.push(col); return col + Math.max(1, Number(th.colSpan) || 1); }, 0);
+const timeOf = (td) => {
+const box = td.getBoundingClientRect();
+if (box.width > 0) {
+const x = box.left + 2;
+const th = heads.find((h) => { const r = h.getBoundingClientRect(); return r.width > 0 && r.left <= x && x < r.right; });
+if (th) return /^\d{1,2}:\d{2}$/.test(diaryText(th)) ? diaryText(th).padStart(5, '0') : '';
+}
+const col = Array.from(td.parentElement.children).slice(0, Array.from(td.parentElement.children).indexOf(td)).reduce((sum, c) => sum + Math.max(1, Number(c.colSpan) || 1), 0);
+const th = heads[starts.indexOf(col)];
+return th && /^\d{1,2}:\d{2}$/.test(diaryText(th)) ? diaryText(th).padStart(5, '0') : '';
+};
+const boxes = [];
+for (const td of diarySlotCells()) {
+const scope = diaryScope(td);
+const item = scope && scope.item;
+const row = scope && scope.row;
+const button = Array.from(td.querySelectorAll('button')).find((b) => diaryText(b));
+const name = String((item && item.CustomerName) || diaryText(button)).replace(/\s+/g, ' ').trim();
+if (!name) continue;
+const first = td.parentElement.children[0];
+const person = String((row && row.UserFullName) || (first && first !== td ? String(first.innerText || first.textContent || '').split('\n')[0] : ''))
+.replace(/\s+/g, ' ').trim().replace(/(\s+[A-Z],)+\s*[A-Z]$/, '').replace(/\s+[A-Z](,\s*[A-Z])+$/, '');
+boxes.push({
+cell: td, button, name, person, time: timeOf(td),
+type: diaryTitleType(button ? button.getAttribute('title') : ''),
+diaryId: item && item.AppointmentID != null ? String(item.AppointmentID) : '',
+status: item && item.CurrentAppoinmentStatusID != null ? String(item.CurrentAppoinmentStatusID) : ''
+});
+}
+return boxes;
+}
+
+function diaryOpenPopovers() {
+return Array.from(document.querySelectorAll('.popover')).filter(isVisible);
+}
+async function diaryClosePopovers() {
+if (!diaryOpenPopovers().length) return;
+const close = Array.from(document.querySelectorAll('button[ng-click="cancelAllPopovers()"]')).find(isVisible);
+if (close) close.click();
+await pollFor(() => !diaryOpenPopovers().length, 1500);
+}
+function diaryDialogs() {
+return Array.from(document.querySelectorAll('.modal.in, .modal.show, [uib-modal-window], .sweet-alert, .swal2-popup, .bootbox')).filter(isVisible);
+}
+
+// Opens the Diary on the booking's dealer and day and finds its box.
+async function diaryFindBooking(booking, token) {
+await closeLeadModal();
+if (!(await diaryOpenPage())) return { error: onLoginPage() ? 'loggedOut' : 'the Diary did not open on Konnect Live' };
+if (isCancelled(token)) return { error: 'cancelled' };
+await diaryClosePopovers();
+const dealer = await diaryChooseDealer(booking);
+if (dealer.error) return dealer;
+if (isCancelled(token)) return { error: 'cancelled' };
+const dayChange = await diaryChooseDay(booking);
+if (dayChange.error) return dayChange;
+if (isCancelled(token)) return { error: 'cancelled' };
+// Fresh from Konnect, so an appointment changed since the page was last
+// loaded is seen as it is now.
+if (!dealer.changed && !dayChange.changed) {
+const refresh = Array.from(document.querySelectorAll('[ng-click="refreshDiary();"], [ng-click="refreshDiary()"]')).find(isVisible);
+const oldCell = diarySlotCells()[0] || null;
+if (refresh) refresh.click();
+if (!(await diaryWaitLoaded(refresh ? oldCell : null, false))) return { error: 'the Diary did not load' };
+}
+if (isCancelled(token)) return { error: 'cancelled' };
+// Read only once the dealer and day are both still right.
+const date = diaryDateButton();
+if (!diaryOnDealer(dealer.name) || !date || !diaryShowsDay(diaryText(date), booking.year, booking.month, booking.day)) return { error: 'the Diary moved off that dealer or day while it was being read' };
+const boxes = diaryReadBoxes();
+return Object.assign({ dealer: dealer.name, day: diaryText(date), boxes }, pickDiaryAppointment(boxes, booking));
+}
+
+// Presses Cancel Appointment on the box, then reads the Diary again to see
+// that it has gone. Konnect may ask "are you sure": a plain yes is given,
+// anything asking for more (a reason) is left for the owner.
+async function diaryCancelBox(box, booking) {
+await diaryClosePopovers();
+if (!box.button) return { error: 'its box has no name button to open' };
+box.button.scrollIntoView({ block: 'center' });
+const dialogsBefore = new Set(diaryDialogs());
+box.button.click();
+const cancel = await pollFor(() => {
+const pops = diaryOpenPopovers();
+return pops.length === 1 ? Array.from(pops[0].querySelectorAll('button[ng-click="cancelAppointment()"]')).find(isVisible) || null : null;
+}, 4000);
+if (!cancel) { await diaryClosePopovers(); return { error: 'Konnect did not offer Cancel Appointment for it (it may already be cancelled or completed)' }; }
+const scope = diaryScope(cancel);
+const opened = scope && scope.item;
+if (box.diaryId && opened && opened.AppointmentID != null && String(opened.AppointmentID) !== box.diaryId) {
+await diaryClosePopovers();
+return { error: 'the actions window that opened was for a different appointment' };
+}
+const realConfirm = window.confirm;
+let asked = '';
+let handed = null;
+window.confirm = (text) => { asked = String(text || ''); return true; };
+try {
+cancel.click();
+let goAhead = false;
+const settled = await pollFor(() => {
+const fresh = diaryDialogs().find((d) => !dialogsBefore.has(d));
+if (fresh) {
+if (goAhead) return null;
+const fields = Array.from(fresh.querySelectorAll('select, textarea, input')).filter((f) => isVisible(f) && !/^(hidden|checkbox|radio|button|submit)$/i.test(f.type || ''));
+const empty = fields.some((f) => (f.tagName === 'SELECT' ? !f.value || f.value === '?' || /^\?/.test(f.value) : !String(f.value || '').trim()));
+const yes = Array.from(fresh.querySelectorAll('button, a.btn')).filter((b) => isVisible(b) && !b.disabled && DIARY_GO_AHEAD.test(diaryText(b)));
+if (empty || yes.length !== 1) { handed = diaryText(fresh).slice(0, 160); return 'hand'; }
+goAhead = true;
+yes[0].click();
+return null;
+}
+const error = Array.from(document.querySelectorAll('.toast-error')).find(isVisible);
+if (error) return `refused: ${diaryText(error).slice(0, 120)}`;
+if (!box.cell.isConnected) return 'gone';
+const now = diaryScope(box.cell);
+if (box.status && now && now.item && String(now.item.CurrentAppoinmentStatusID) !== box.status) return 'changed';
+return null;
+}, 10000);
+if (settled === 'hand') return { hand: true, text: handed };
+if (settled && settled.startsWith('refused')) return { error: `Konnect ${settled}` };
+} finally {
+window.confirm = realConfirm;
+}
+await diaryClosePopovers();
+// Read again, fresh, to see what Konnect now has.
+const refresh = Array.from(document.querySelectorAll('[ng-click="refreshDiary();"], [ng-click="refreshDiary()"]')).find(isVisible);
+const oldCell = diarySlotCells()[0] || null;
+if (refresh) refresh.click();
+await diaryWaitLoaded(refresh ? oldCell : null, false);
+const again = diaryReadBoxes().find((b) => (box.diaryId ? b.diaryId === box.diaryId
+: b.time === box.time && b.person === box.person && diaryNameMatches(b.name, box.name)));
+if (!again) return { removed: true, asked };
+if (box.status && again.status && again.status !== box.status) return { removed: true, cancelledShown: true, asked };
+return { error: 'it is still in the Diary after Cancel Appointment was pressed' };
+}
+
+function diaryShown(found, booking) {
+const pick = found.pick;
+const moved = booking.person && pick.person && diaryKeyText(pick.person) !== diaryKeyText(booking.person) ? ` (booked with ${booking.person})` : '';
+return {
+name: pick.name, time: pick.time, person: pick.person, type: pick.type, dealer: found.dealer, day: found.day,
+idMatched: !!booking.appointmentId && pick.diaryId === String(booking.appointmentId),
+text: `${pick.name} at ${pick.time} on ${diaryDayLabel(booking.year, booking.month, booking.day)} in the ${found.dealer} diary${pick.person ? `, with ${pick.person}${moved}` : ''}${pick.type ? `, ${pick.type.replace(/\b[a-z]/g, (c) => c.toUpperCase())}` : ''}`
+};
+}
+
+function diaryFindErrorText(found, booking) {
+const who = booking.name || booking.fullName || 'The customer';
+const where = `on ${diaryDayLabel(booking.year, booking.month, booking.day)} in the ${found.dealer || booking.dealer || booking.diaryDealer} diary`;
+if (found.error === 'several') return `There are ${found.count} appointments for ${who} at ${booking.time} ${where}, and the tool cannot tell which is this booking. Remove it by hand on Konnect Live.`;
+if (found.error === 'none') return found.elsewhere && found.elsewhere.length
+? `${who} is not at ${booking.time} ${where}: Konnect has them at ${found.elsewhere.join(' and ')}. Remove it by hand if that is the one.`
+: `${who} is not at ${booking.time} ${where}. It may already have been removed.`;
+return `${who} could not be looked for: ${found.error}.`;
+}
+
+// The two steps, under the same lock and rules as opening a customer or
+// checking a booking. Answered once.
+let linkDiaryCount = 0;
+async function diaryRequest(booking, step, diaryId) {
+let reply = await diaryRequestOnce(booking, step, diaryId);
+if (reply.text === LOGGED_OUT_NOTE) {
+if (await logInForRequest()) reply = await diaryRequestOnce(booking, step, diaryId);
+else { openNote = LOGGED_OUT_NOTE; render(); }
+}
+return reply;
+}
+async function diaryRequestOnce(booking, step, diaryId) {
+const no = (text, more) => Object.assign({ ok: false, found: false, removed: false, text }, more || {});
+if (destroyed) return no('');
+const busy = pageBusyReason();
+if (busy) return no(busy);
+if (openInFlight || klcShared.stepBusy) return no('A customer is being opened on Konnect Live. Try again in a moment.');
+const mine = { key: `diary:${++linkDiaryCount}`, token: { cancelled: false, loggedOut: false, replaced: false } };
+const gaveWay = () => no(mine.token.loggedOut ? LOGGED_OUT_NOTE : (mine.token.replaced ? 'A customer was opened by hand instead. Nothing was removed. Try again in a moment.' : RUN_BUSY_NOTE));
+const who = booking.name || booking.fullName || 'the customer';
+openInFlight = mine;
+openNoteKey = mine.key;
+openNote = step === 'cancel' ? `Removing ${who}'s ${booking.time} appointment from the diary...` : `Looking for ${who} in the ${booking.dealer || booking.diaryDealer} diary...`;
+openNoteOpened = '';
+openNoteUntil = 0;
+render();
+klcShared.stepBusy = true;
+pageMovedByHand = true;
+const loginWatch = setInterval(() => {
+if (!onLoginPage() || mine.token.cancelled) return;
+mine.token.cancelled = true;
+mine.token.loggedOut = true;
+if (openInFlight === mine) { openInFlight = null; openNote = LOGGED_OUT_NOTE; render(); }
+}, 300);
+let reply;
+try {
+const found = await diaryFindBooking(booking, mine.token);
+if (mine.token.cancelled || destroyed) reply = null;
+else if (found.error === 'loggedOut' || onLoginPage()) reply = no(LOGGED_OUT_NOTE);
+else if (!found.pick) reply = no(found.error === 'several' || found.error === 'none' ? `${diaryFindErrorText(found, booking)} Nothing was removed.` : `${who} could not be looked for: ${found.error}. Nothing was removed.`);
+else if (step === 'find') {
+const shown = diaryShown(found, booking);
+found.pick.cell.style.outline = '3px solid #dc2626';
+found.pick.cell.scrollIntoView({ block: 'center' });
+reply = { ok: true, found: true, removed: false, diaryId: found.pick.diaryId, shown, text: `Found ${shown.text}.` };
+} else if (diaryId && found.pick.diaryId !== diaryId) {
+reply = no(`The appointment for ${who} at ${booking.time} is not the one found before (it may have been moved or booked again). Nothing was removed. Press Remove from diary again.`);
+} else {
+const shown = diaryShown(found, booking);
+const done = await diaryCancelBox(found.pick, booking);
+if (done.removed) reply = { ok: true, found: true, removed: true, diaryId: found.pick.diaryId, shown, text: done.cancelledShown ? `Cancelled: Konnect now shows ${shown.text} as cancelled.` : `Removed from the diary: ${shown.text}.` };
+else if (done.hand) reply = no(`Cancel Appointment was pressed, and Konnect Live is asking for more before it cancels ("${done.text}"). Finish it on the Konnect Live tab.`, { found: true, hand: true, diaryId: found.pick.diaryId, shown });
+else reply = no(`${who}'s appointment was not removed: ${done.error}. Check it on the Konnect Live tab.`, { found: true, diaryId: found.pick.diaryId, shown });
+}
+} catch (error) {
+console.error('KonnectLeadChecker: the diary could not be worked:', errorText(error));
+reply = no(`${who}'s appointment could not be looked for: the tool hit an error. Nothing was removed.`);
+} finally {
+clearInterval(loginWatch);
+klcShared.stepBusy = false;
+}
+if (!reply || mine.token.cancelled || destroyed) return gaveWay();
+openInFlight = null;
+openNote = reply.text;
+openNoteUntil = Date.now() + 8000;
+setTimeout(() => { if (!destroyed) render(); }, 8100);
+render();
+return reply;
+}
+
+function diaryRequestFromLink(data) {
+const step = data.step === 'cancel' ? 'cancel' : 'find';
+const answer = (reply) => linkPost(Object.assign({ type: 'workTools:unbooked', step }, data.id == null ? {} : { id: data.id }, reply));
+const read = diaryBookingFrom(data.booking);
+if (read.error) { answer({ ok: false, found: false, removed: false, text: `${read.error} Nothing was removed.` }); return; }
+const diaryId = data.diaryId == null ? '' : String(data.diaryId);
+diaryRequest(read.booking, step, diaryId).then(answer, () => answer({ ok: false, found: false, removed: false, text: 'The diary could not be worked: the tool hit an error. Nothing was removed.' }));
 }
 
 // Capture phase, so a press on the initials never reaches the row around
@@ -8240,6 +8791,7 @@ if (destroyed || !manager || event.origin !== MANAGER_ORIGIN || event.source !==
 const data = event.data;
 if (data && data.type === 'workTools:open') { openCustomerFromLink(data); return; }
 if (data && data.type === 'workTools:verify') { verifyBookingFromLink(data); return; }
+if (data && data.type === 'workTools:unbook') { diaryRequestFromLink(data); return; }
 if (!data || data.type !== 'workTools:batch' || typeof data.tsv !== 'string') return;
 const id = data.id == null ? null : data.id;
 const current = linkedBatch();

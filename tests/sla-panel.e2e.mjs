@@ -969,13 +969,13 @@ async function rescue() {
 }
 
 async function bookingsToday() {
-  console.log('\nBookings on the Today row: chip, list, Check now and Copy rows');
+  console.log('\nBookings on the Today row: chip, list, Check now, Copy rows and Remove from diary');
   const sheetRow = (name) => ['13/11/2026', name, 'Crawley', 'Test Drive', '14 November 2026', '10:00', '', 'AB12CDE'].join('\t');
-  const booking = (id, name, over) => ({ id, name, email: `${name.toLowerCase().replace(' ', '.')}@example.com`, phone: '07700 900111', dealer: 'Crawley', apptType: 'Test Drive', apptDate: '14 November 2026', row: sheetRow(name), bookedAt: new Date().toISOString(), state: 'waiting', tries: 0, checkedAt: null, appointment: null, outcome: null, sent: null, text: '', ...over });
+  const booking = (id, name, over) => ({ id, name, email: `${name.toLowerCase().replace(' ', '.')}@example.com`, phone: '07700 900111', dealer: 'Crawley', apptType: 'Test Drive', apptDate: '14 November 2026', row: sheetRow(name), bookingKey: `lead-${id} 2026-11-14 10:00 Test Drive`, bookedAt: new Date().toISOString(), state: 'waiting', tries: 0, checkedAt: null, appointment: null, outcome: null, sent: null, text: '', ...over });
   const seeded = { savedAt: new Date().toISOString(), bookings: [
     booking('bk-sam', 'Sam Buyer', { state: 'checked', tries: 1, appointment: true, outcome: true, sent: true, text: 'Checked on Konnect Live.' }),
     booking('bk-jo', 'Jo Example'),
-    booking('bk-pat', 'Pat Example', { state: 'failed', tries: 6, appointment: true, outcome: true, sent: false, text: 'Still missing after 6 tries: sent to dealership.' }),
+    booking('bk-pat', 'Pat Example', { bookingKey: '', state: 'failed', tries: 6, appointment: true, outcome: true, sent: false, text: 'Still missing after 6 tries: sent to dealership.' }),
     booking('bk-old', 'Old Example', { bookedAt: new Date(Date.now() - 13 * 3600000).toISOString() })] };
   const t = await open(() => { window.__workToolsLinkTiming = { tickMs: 40 }; }, { _workToolsBookingChecks: seeded });
   await openPanel(t.page);
@@ -983,7 +983,8 @@ async function bookingsToday() {
   const rows = () => t.page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#_slaBookings .sla-bk')).map((r) => [r.dataset.booking, {
     name: r.querySelector('.sla-nm i').textContent, state: r.dataset.state, meta: Array.from(r.querySelectorAll('.sla-bkmeta span')).map((s) => s.textContent.trim()).join(' | '),
     note: (r.querySelector('.sla-bknote') || {}).textContent || '', amber: !!r.querySelector('.sla-bknote.warn') && getComputedStyle(r.querySelector('.sla-bknote.warn')).color === 'rgb(168, 90, 0)',
-    button: (r.querySelector('button') || {}).textContent || '', twoLines: r.querySelector('.sla-bkmeta').getBoundingClientRect().top > r.querySelector('.sla-nm').getBoundingClientRect().top }])));
+    check: (r.querySelector('[data-act="check"]') || {}).textContent || '', remove: (r.querySelector('[data-act="remove"]') || {}).textContent || '', removeOff: !!(r.querySelector('[data-act="remove"]') || {}).disabled,
+    confirm: (r.querySelector('[data-confirm]') || {}).textContent || '', tags: Array.from(r.querySelectorAll('.sla-nm .sla-tag')).map((x) => x.textContent).join('|'), twoLines: r.querySelector('.sla-bkmeta').getBoundingClientRect().top > r.querySelector('.sla-nm').getBoundingClientRect().top }])));
   const verifies = () => t.page.evaluate(() => window.toLive.filter((m) => m.type === 'workTools:verify'));
   check('the Bookings chip counts checked of this shift\'s bookings, amber when one failed', JSON.stringify(await chip()) === JSON.stringify({ text: 'Bookings 1 of 3 checked', warn: true, pressed: 'false' }), await chip());
   check('the list is closed until the chip is pressed', await t.page.evaluate(() => !document.getElementById('_slaBookings')));
@@ -993,10 +994,11 @@ async function bookingsToday() {
   check('a row is two lines: the name, then dealer, type, date and the three results', r['bk-sam'].name === 'Sam Buyer' && r['bk-sam'].twoLines && r['bk-sam'].meta === 'Crawley | Test Drive | 14 November 2026 | In diary ✓ | Outcome set ✓ | Sent to dealership ✓', r['bk-sam']);
   check('a booking not checked yet reads not yet for each', r['bk-jo'].meta === 'Crawley | Test Drive | 14 November 2026 | In diary not yet | Outcome set not yet | Sent to dealership not yet' && /^Not checked yet/.test(r['bk-jo'].note) && !r['bk-jo'].amber, r['bk-jo']);
   check('a failed booking shows what is missing in amber', r['bk-pat'].meta.endsWith('In diary ✓ | Outcome set ✓ | Sent to dealership not yet') && r['bk-pat'].note === 'Still missing after 6 tries: sent to dealership.' && r['bk-pat'].amber, r['bk-pat']);
-  check('Check now is on each booking not yet checked', r['bk-sam'].button === '' && r['bk-jo'].button === 'Check now' && r['bk-pat'].button === 'Check now', r);
+  check('Check now is on each booking not yet checked', r['bk-sam'].check === '' && r['bk-jo'].check === 'Check now' && r['bk-pat'].check === 'Check now', r);
+  check('Remove from diary is on every booking, greyed on one that does not say its time', r['bk-sam'].remove === 'Remove from diary' && !r['bk-sam'].removeOff && !r['bk-jo'].removeOff && r['bk-pat'].remove === 'Remove from diary' && r['bk-pat'].removeOff, r);
   await shot(t.page, 'bookings-list.png');
 
-  await t.page.click('#_slaBookings .sla-bk[data-booking="bk-jo"] button');
+  await t.page.click('#_slaBookings .sla-bk[data-booking="bk-jo"] [data-act="check"]');
   check('Check now with Konnect Live not open says so and sends nothing', /Konnect Live is not open/.test(await toast(t.page)) && (await verifies()).length === 0, await toast(t.page));
   await t.page.evaluate(() => window.fromLive({ type: 'workTools:ready', url: 'https://carbot.ai/konnectlive/(v1.2.200)/home.html', state: 'idle', batchId: null, done: 0, total: 0 }));
   await waitFor(t.page, () => window.toLive.some((m) => m.type === 'workTools:verify'), null, 4000);
@@ -1026,7 +1028,7 @@ async function bookingsToday() {
   check('Check now at the top asks about every booking not yet checked', sent.length === 2 && sent[1].id === 'bk-pat', sent.map((m) => m.id));
   await t.page.evaluate(() => window.fromLive({ type: 'workTools:verified', id: 'bk-pat', ok: true, found: true, appointment: true, outcome: true, sent: true, text: '' }));
   const all = await chip();
-  check('with every booking checked the chip is no longer amber and Check now has gone', all.text === 'Bookings 3 of 3 checked' && !all.warn && await t.page.evaluate(() => !document.querySelector('#_slaBookings button:not(#_slaBookingsCopy):not(#_slaBookingsCopyAll)')), all);
+  check('with every booking checked the chip is no longer amber and Check now has gone', all.text === 'Bookings 3 of 3 checked' && !all.warn && await t.page.evaluate(() => !document.querySelector('#_slaBookings [data-act="check"], #_slaBookingsCheckAll')), all);
   // A new booking from the agent desktop arrives as a storage event.
   const other = await t.context.newPage();
   await other.goto(`${base}/`);
@@ -1035,6 +1037,51 @@ async function bookingsToday() {
   check('a booking made on the agent desktop shows without a click', (await chip()).text === 'Bookings 3 of 4 checked' && !!(await rows())['bk-kim'], await chip());
   await sleep(400);
   check('and is not checked before it is due', (await verifies()).length === 2);
+
+  // Remove from diary: Konnect Live finds it first, and only the owner's
+  // Cancel this appointment sends the removal, for the appointment found.
+  const unbooks = () => t.page.evaluate(() => window.toLive.filter((m) => m.type === 'workTools:unbook'));
+  const removeBtn = (id) => `#_slaBookings .sla-bk[data-booking="${id}"] [data-act="remove"]`;
+  await t.page.click(removeBtn('bk-sam'));
+  await waitFor(t.page, () => window.toLive.some((m) => m.type === 'workTools:unbook'), null, 4000);
+  let asked = await unbooks();
+  check('Remove from diary asks Konnect Live to find it, with the day, time and dealer', asked.length === 1 && JSON.stringify(asked[0]) === JSON.stringify({ type: 'workTools:unbook', id: 'bk-sam', step: 'find', diaryId: '', booking: { name: 'Sam Buyer', fullName: '', dealer: 'Crawley', diaryDealer: '', year: 2026, month: 11, day: 14, time: '10:00', type: 'Test Drive', person: '', appointmentId: '' } }), asked);
+  r = await rows();
+  check('while it looks the row says so and its buttons are greyed', r['bk-sam'].note === 'Looking for it in the diary on Konnect Live...' && r['bk-sam'].removeOff, r['bk-sam']);
+  await t.page.click(removeBtn('bk-jo'), { force: true });
+  check('another booking cannot be looked for at the same time', /Another booking is being looked for/.test(await toast(t.page)) && (await unbooks()).length === 1, await toast(t.page));
+  await t.page.evaluate(() => window.fromLive({ type: 'workTools:unbooked', id: 'bk-sam', step: 'find', ok: true, found: true, removed: false, diaryId: '9001', text: 'Found Mr S Buyer at 10:00 on Sat 14 Nov in the Crawley diary, with Pat Seller, Test Drive.' }));
+  r = await rows();
+  check('what Konnect Live found is shown before anything is cancelled', r['bk-sam'].confirm.startsWith('Konnect Live has Mr S Buyer at 10:00 on Sat 14 Nov in the Crawley diary, with Pat Seller, Test Drive. Cancel this appointment?') && /Cancel this appointment\s*Keep it$/.test(r['bk-sam'].confirm.trim()) && (await unbooks()).length === 1, r['bk-sam']);
+  await shot(t.page, 'bookings-remove-confirm.png');
+  await t.page.click('#_slaBookings [data-confirm="bk-sam"] [data-act="keep"]');
+  await sleep(200);
+  r = await rows();
+  check('Keep it sends nothing and puts the row back', !r['bk-sam'].confirm && !r['bk-sam'].removeOff && (await unbooks()).length === 1, r['bk-sam']);
+  check('and Cancel this appointment does nothing without a fresh find', await t.page.evaluate(() => { window._confirmRemoveBooking('bk-sam'); return window.toLive.filter((m) => m.type === 'workTools:unbook').length; }) === 1);
+
+  await t.page.click(removeBtn('bk-sam'));
+  await waitFor(t.page, () => window.toLive.filter((m) => m.type === 'workTools:unbook').length === 2, null, 4000);
+  await t.page.evaluate(() => window.fromLive({ type: 'workTools:unbooked', id: 'bk-sam', step: 'find', ok: true, found: true, removed: false, diaryId: '9001', text: 'Found Mr S Buyer at 10:00 on Sat 14 Nov in the Crawley diary, with Pat Seller, Test Drive.' }));
+  await t.page.click('#_slaBookings [data-confirm="bk-sam"] [data-act="confirm"]');
+  await waitFor(t.page, () => window.toLive.filter((m) => m.type === 'workTools:unbook').length === 3, null, 4000);
+  asked = await unbooks();
+  check('Cancel this appointment sends the removal for the appointment found', asked[2].step === 'cancel' && asked[2].id === 'bk-sam' && asked[2].diaryId === '9001' && asked[2].booking.time === '10:00', asked[2]);
+  r = await rows();
+  check('the row says it is being removed', r['bk-sam'].note === 'Removing it from the diary on Konnect Live...' && !r['bk-sam'].confirm, r['bk-sam']);
+  await t.page.evaluate(() => window.fromLive({ type: 'workTools:unbooked', id: 'bk-sam', step: 'cancel', ok: true, found: true, removed: true, diaryId: '9001', text: 'Removed from the diary: Mr S Buyer at 10:00 on Sat 14 Nov in the Crawley diary, with Pat Seller, Test Drive.' }));
+  r = await rows();
+  const kept = await t.page.evaluate(() => JSON.parse(localStorage.getItem('_workToolsBookingChecks')).bookings.find((b) => b.id === 'bk-sam') || {});
+  check('once removed the row is tagged, has no buttons and says to take its copied row off the sheet', r['bk-sam'].state === 'removed' && /Removed from diary/.test(r['bk-sam'].tags) && !r['bk-sam'].remove && !r['bk-sam'].check
+    && r['bk-sam'].note === 'Removed from the diary: Mr S Buyer at 10:00 on Sat 14 Nov in the Crawley diary, with Pat Seller, Test Drive. Its row was already copied: take it off the sheet.' && kept.state === 'removed' && !!kept.removedAt, { row: r['bk-sam'], kept });
+  await shot(t.page, 'bookings-removed.png');
+  check('a removed booking is not counted on the chip', (await chip()).text === 'Bookings 2 of 3 checked', await chip());
+
+  await t.page.click(removeBtn('bk-jo'));
+  await waitFor(t.page, () => window.toLive.filter((m) => m.type === 'workTools:unbook').length === 4, null, 4000);
+  await t.page.evaluate(() => window.fromLive({ type: 'workTools:unbooked', id: 'bk-jo', step: 'find', ok: false, found: false, removed: false, text: 'Jo Example is not at 10:00 on Sat 14 Nov in the Crawley diary. It may already have been removed. Nothing was removed.' }));
+  r = await rows();
+  check('when Konnect Live cannot find it the row says why in amber, and nothing is offered to cancel', r['bk-jo'].note === 'Jo Example is not at 10:00 on Sat 14 Nov in the Crawley diary. It may already have been removed. Nothing was removed.' && r['bk-jo'].amber && !r['bk-jo'].confirm && !r['bk-jo'].removeOff, r['bk-jo']);
   check('no page errors', t.errors.length === 0, t.errors);
   await t.context.close();
 }

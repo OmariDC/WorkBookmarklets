@@ -32,6 +32,8 @@ nav { background: #222; height: 50px; }
      - A search containing "pairwell" finds Robin Pairwell, with two leads
        from the same source and a call on the newer one.
      - Any other search finds one customer whose timeline has no sales leads.
+     - #/vipEventDiary is the Diary, with appointments set by a test in
+       mock.diary.appointments (see the Diary code below).
      window.mock.logOut() swaps the page for the login form; pressing Login
      brings it back. -->
 <nav class="navbar navbar-inverse navbar-fixed-top"><ul class="nav navbar-right top-nav"><li>Menu</li></ul><div class="navbar-collapse"></div></nav>
@@ -192,6 +194,191 @@ nav { background: #222; height: 50px; }
   }
 
   window.addEventListener('hashchange', () => { if (/^#\/search/.test(location.hash)) view.innerHTML = ''; });
+
+  // The Diary (#/vipEventDiary): a dealer list, a day with a date picker
+  // and Previous / Next Day, and a table of people by times. Each named box
+  // gives its appointment through angular.element(td).scope().item, and its
+  // name button opens an actions window with Cancel Appointment.
+  // mock.diary.cancelMode: 'direct' (gone at once), 'confirm' (an "are you
+  // sure" window with Yes), 'reason' (a window wanting a reason), 'native'
+  // (window.confirm), 'stays' (nothing happens), 'status' (stays, shown as
+  // cancelled). brokenPicker: the date picker never opens. wrongPopover:
+  // the actions window is for another appointment.
+  const DIARY_TIMES = [];
+  for (let m = 8 * 60 + 30; m <= 19 * 60; m += 30) DIARY_TIMES.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+  const LONG_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const LONG_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const diary = mock.diary = {
+    dealers: ['National Dealer', 'Stellantis &You National Used Cars', 'Crawley', 'Preston', 'Sale', 'Sheffield'],
+    people: { Preston: ['Sam Tester', 'Alex Other'], Crawley: ['Pat Seller'], Sale: ['Lee Saleperson'], Sheffield: ['Kim Sheff'] },
+    appointments: [],
+    state: { dealer: '', date: new Date(2026, 11, 16) },
+    view: null,
+    cancelMode: 'direct',
+    cancelled: [],
+    loads: 0,
+    loadDelay: 150,
+    brokenPicker: false,
+    wrongPopover: false
+  };
+  const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const ordinal = (n) => `${n}${n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th'}`;
+  const dateText = (d) => `${LONG_DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${ordinal(d.getDate())}`;
+  function diaryEl(selector) { return view.querySelector(selector); }
+  function closePopovers() { document.querySelectorAll('.popover').forEach((p) => p.remove()); }
+  function closeDialogs() { document.querySelectorAll('.modal.diary-dialog').forEach((m) => m.remove()); }
+  function cancelNow(appt) {
+    diary.cancelled.push(appt.id);
+    if (diary.cancelMode === 'status') appt.status = 5;
+    else diary.appointments = diary.appointments.filter((a) => a !== appt);
+    closePopovers();
+    loadDiary();
+  }
+  function dialog(html, wire) {
+    const modal = document.createElement('div');
+    modal.className = 'modal in diary-dialog';
+    modal.setAttribute('role', 'dialog');
+    modal.innerHTML = html;
+    document.body.appendChild(modal);
+    wire(modal);
+  }
+  function cancelAppointment(appt) {
+    const mode = diary.cancelMode;
+    if (mode === 'stays') { closePopovers(); return; }
+    if (mode === 'native') { setTimeout(() => { if (window.confirm('Are you sure you want to cancel this appointment?')) cancelNow(appt); }, 50); return; }
+    if (mode === 'confirm') {
+      setTimeout(() => dialog('<p>Are you sure you want to cancel this appointment?</p><button class="btn no">No</button> <button class="btn yes">Yes</button>', (m) => {
+        m.querySelector('.no').addEventListener('click', () => m.remove());
+        m.querySelector('.yes').addEventListener('click', () => { m.remove(); cancelNow(appt); });
+      }), 80);
+      return;
+    }
+    if (mode === 'reason') {
+      setTimeout(() => dialog('<p>Why is the appointment being cancelled?</p><select><option value="?"></option><option value="1">Customer cancelled</option></select> <button class="btn">Cancel Appointment</button> <button class="btn">Close</button>', () => {}), 80);
+      return;
+    }
+    setTimeout(() => cancelNow(appt), 80);
+  }
+  function openPopover(button, appt) {
+    closePopovers();
+    const other = diary.wrongPopover ? diary.appointments.find((a) => a !== appt) || appt : appt;
+    const pop = document.createElement('div');
+    pop.className = 'popover bottom fade in';
+    pop.style.cssText = 'position:absolute;background:#fff;border:1px solid #999;padding:6px;z-index:10;';
+    pop.innerHTML = '<h3>Actions</h3><button ng-click="showDetails()">Show Details</button><button ng-click="moveAptStart()">Move Appointment</button>'
+      + (appt.status === 5 ? '' : '<button ng-click="cancelAppointment()">Cancel Appointment</button>')
+      + '<button ng-click="cancelAllPopovers()">Close</button>';
+    pop.querySelectorAll('button').forEach((b) => { b.__scope = { item: { AppointmentID: other.id, CurrentAppoinmentStatusID: other.status } }; });
+    const box = button.getBoundingClientRect();
+    pop.style.left = `${box.left + window.scrollX}px`;
+    pop.style.top = `${box.bottom + window.scrollY + 4}px`;
+    document.body.appendChild(pop);
+    const cancel = pop.querySelector('[ng-click="cancelAppointment()"]');
+    if (cancel) cancel.addEventListener('click', () => cancelAppointment(other));
+    pop.querySelector('[ng-click="cancelAllPopovers()"]').addEventListener('click', closePopovers);
+  }
+  function drawTable() {
+    const body = diaryEl('tbody');
+    if (!body) return;
+    body.innerHTML = '';
+    const people = diary.state.dealer ? (diary.people[diary.state.dealer] || []) : [];
+    const day = isoDay(diary.state.date);
+    people.forEach((person, p) => {
+      const tr = document.createElement('tr');
+      tr.setAttribute('ng-repeat', 'row in diaryData.Rows | filter: filterRows');
+      const row = { UserFullName: person, UserID: 100 + p };
+      tr.innerHTML = `<td ng-click="controlUsernamePopover(row.UserID)">${person}<br>N, U</td>`;
+      for (let t = 0; t < DIARY_TIMES.length; t += 1) {
+        const appt = diary.appointments.find((a) => a.dealer === diary.state.dealer && a.date === day && a.person === person && a.time === DIARY_TIMES[t]);
+        const td = document.createElement('td');
+        td.setAttribute('ng-click', 'SelectTimeSlot(row.UserFullName, item.UserID, item.AppointmentTimeSlotID, item.AppointmentID, item.BlockedAppointmentID, item.CustomerSurvey)');
+        td.setAttribute('ng-repeat', 'item in diaryData.Items | filter: {UserFullName : row.UserFullName, IsDiaryHiddenSlot : false}');
+        const item = { UserFullName: person, UserID: row.UserID, AppointmentTimeSlotID: t, AppointmentID: appt ? appt.id : null, CustomerName: appt ? appt.name : null, CurrentAppoinmentStatusID: appt ? appt.status : null };
+        if (appt) {
+          td.innerHTML = `<i class="fa fa-phone"></i><button class="btn-sm ng-binding btn btn-primary" ng-show="item.CustomerName != null && calendar.selectedCustomerSurveyID == null" title="${appt.name}: ${appt.type} Appointment (From Contact Centre)">${appt.name}</button> ${appt.status === 5 ? 'CX' : 'BK'}`;
+          if (appt.length === 60) { td.colSpan = 2; t += 1; }
+          td.querySelector('button').addEventListener('click', (event) => { event.stopPropagation(); openPopover(event.currentTarget, appt); });
+        } else {
+          td.innerHTML = '<span class="ng-hide">BLOCKED</span><button class="btn-sm ng-binding ng-hide btn btn-primary" ng-show="item.CustomerName != null && calendar.selectedCustomerSurveyID == null" title=": Appointment (From Contact Centre)"></button>';
+        }
+        td.__scope = { item, row };
+        tr.appendChild(td);
+      }
+      body.appendChild(tr);
+    });
+  }
+  function loadDiary() {
+    diary.loads += 1;
+    const load = diary.loads;
+    setTimeout(() => { if (load === diary.loads && /^#\/vipEventDiary/.test(location.hash)) drawTable(); }, diary.loadDelay);
+  }
+  function showDate() {
+    const button = diaryEl('[ng-click="openStartDate($event)"]');
+    if (button) button.textContent = dateText(diary.state.date);
+  }
+  function setDate(d) { diary.state.date = d; diary.view = null; showDate(); loadDiary(); }
+  function drawPicker() {
+    const holder = diaryEl('.dp');
+    const shown = diary.view;
+    const first = new Date(shown.getFullYear(), shown.getMonth(), 1);
+    const start = new Date(first);
+    start.setDate(1 - first.getDay());
+    let days = '';
+    for (let i = 0; i < 42; i += 1) {
+      const d = new Date(start);
+      d.setDate(start.getDate() + i);
+      const other = d.getMonth() !== shown.getMonth();
+      days += `<button type="button" class="btn btn-default btn-sm${isoDay(d) === isoDay(diary.state.date) ? ' active' : ''}" ng-click="select(dt.date)" data-day="${isoDay(d)}"><span class="${other ? 'text-muted' : ''}">${String(d.getDate()).padStart(2, '0')}</span></button>`;
+      if (i % 7 === 6) days += '<br>';
+    }
+    holder.innerHTML = `<ul class="uib-datepicker-popup dropdown-menu" style="display:block;list-style:none;padding:4px;border:1px solid #999;background:#fff">
+      <li><button type="button" class="btn btn-default btn-sm pull-left uib-left" ng-click="move(-1)">previous</button>
+      <button type="button" id="datepicker-12-3456-title" class="btn btn-default btn-sm uib-title" ng-click="toggleMode()">${LONG_MONTHS[shown.getMonth()]} ${shown.getFullYear()}</button>
+      <button type="button" class="btn btn-default btn-sm pull-right uib-right" ng-click="move(1)">next</button></li>
+      <li>${days}</li>
+      <li><button type="button" ng-click="select('today', $event)">Today</button><button type="button" ng-click="close($event)">Close</button></li></ul>`;
+    holder.querySelector('.uib-left').addEventListener('click', () => { diary.view = new Date(shown.getFullYear(), shown.getMonth() - 1, 1); drawPicker(); });
+    holder.querySelector('.uib-right').addEventListener('click', () => { diary.view = new Date(shown.getFullYear(), shown.getMonth() + 1, 1); drawPicker(); });
+    holder.querySelector('[ng-click="close($event)"]').addEventListener('click', () => { holder.innerHTML = ''; diary.view = null; });
+    holder.querySelectorAll('[ng-click="select(dt.date)"]').forEach((b) => b.addEventListener('click', () => {
+      const [y, m, d] = b.dataset.day.split('-').map(Number);
+      holder.innerHTML = '';
+      setDate(new Date(y, m - 1, d));
+    }));
+  }
+  function drawDiary() {
+    view.innerHTML = `<div class="diary" style="padding-top:60px">
+      <div class="dd" style="display:inline-block;position:relative"><span class="dd-toggle" style="padding:4px;border:1px solid #999;cursor:pointer">${diary.state.dealer || 'Select Dealer'}</span>
+        <ul class="dropdown-menu scrollable-dropdown-menu dropdown-menu-right" style="display:none;position:absolute;background:#fff;border:1px solid #999;list-style:none;padding:4px;z-index:5">
+        ${diary.dealers.map((d) => `<li ng-click="dealerSelected(dealer)" ng-repeat="dealer in dealers | filter : filterDealers" class="ng-scope"><a class="ng-binding">${d.replace(/&/g, '&amp;')}</a></li>`).join('')}</ul></div>
+      <i class="fa fa-refresh" ng-click="refreshDiary();" title="Refresh Diary">R</i>
+      <div><button type="button" class="btn btn-primary pull-left" ng-click="GetPreviousDayData()">Previous Day</button>
+      <button type="button" class="btn btn-default ng-binding" ng-click="openStartDate($event)"></button>
+      <button type="button" class="btn btn-primary pull-right" ng-click="GetNextDayData()">Next Day</button></div>
+      <div class="dp"></div>
+      <table class="table-bordered table-striped" style="table-layout:fixed;border-collapse:collapse"><thead><tr><th style="width:120px"></th>${DIARY_TIMES.map((t) => `<th ng-repeat="col in diaryData.ColumnHeaders" class="ng-binding ng-scope" style="width:56px">${t}</th>`).join('')}</tr></thead><tbody></tbody></table>
+    </div>`;
+    const menu = diaryEl('.dd ul');
+    diaryEl('.dd-toggle').addEventListener('click', () => { menu.style.display = menu.style.display === 'none' ? 'block' : 'none'; });
+    menu.querySelectorAll('li').forEach((li, i) => li.addEventListener('click', () => {
+      diary.state.dealer = diary.dealers[i];
+      diaryEl('.dd-toggle').textContent = diary.dealers[i];
+      menu.style.display = 'none';
+      loadDiary();
+    }));
+    diaryEl('[ng-click="refreshDiary();"]').addEventListener('click', loadDiary);
+    diaryEl('[ng-click="GetPreviousDayData()"]').addEventListener('click', () => { const d = new Date(diary.state.date); d.setDate(d.getDate() - 1); setDate(d); });
+    diaryEl('[ng-click="GetNextDayData()"]').addEventListener('click', () => { const d = new Date(diary.state.date); d.setDate(d.getDate() + 1); setDate(d); });
+    diaryEl('[ng-click="openStartDate($event)"]').addEventListener('click', () => {
+      if (diary.brokenPicker) return;
+      diary.view = new Date(diary.state.date.getFullYear(), diary.state.date.getMonth(), 1);
+      drawPicker();
+    });
+    showDate();
+    loadDiary();
+  }
+  window.addEventListener('hashchange', () => { if (/^#\/vipEventDiary/.test(location.hash)) drawDiary(); });
+  mock.openDiary = () => { location.hash = '#/vipEventDiary'; };
 
   mock.logOut = () => {
     const navHtml = '<ul class="nav navbar-right top-nav"><li>Menu</li></ul><div class="navbar-collapse"></div>';

@@ -15,6 +15,7 @@ Browser bookmarklets used by staff inside the Konnect CRM. The main tools are:
 - Konnect Manager and the agent desktop are the same site in separate tabs. Lead Re setup asks SLA Manager for a check, and reads its progress, the link state and the Post Closure results, through shared localStorage. The key names are constants with the same name in both files.
 - SLA Manager can ask the Lead Checker to open one customer (from the control behind a lead card's initials), and the Lead Checker sends each review decision back as it is made. Lead Re setup records its own decisions in shared storage, and SLA Manager's "Copy review decisions" gathers both.
 - Konnect Notes records each diary booking it makes in shared storage. A few minutes later SLA Manager asks the Lead Checker to read that customer's timeline (`workTools:verify`, answered by `workTools:verified`) for the appointment, its outcome and the send to the dealership, and lists the results under Bookings.
+- Remove from diary under Bookings takes two steps (`workTools:unbook`, answered by `workTools:unbooked`). The Lead Checker first finds the appointment in the Konnect Live Diary by dealer, day, time and name, and changes nothing. Only the owner's Cancel this appointment then sends `step: 'cancel'` with the diary ID found, and the Lead Checker cancels only that same appointment. Anything unclear (no match, two matches, a window asking for a reason) is refused or left for the owner.
 - Each tool's Clear & Stop clears only its own data. Customer data in storage is kept for one shift (12 hours).
 - The agent desktop page must never be reloaded by a tool.
 
@@ -37,6 +38,7 @@ Where Playwright with Chromium is available, also run the browser suites for wha
 - `lead-reset` and `desk-runs`: Lead Re setup (Re setup, Post Closure, Email Only) on mock agent desktop pages in `tests/agent-desktop-mock/`.
 - `sla-link` and `sla-panel`: SLA Manager's side of the link and its panel.
 - `lead-checker-link` and `lead-checker-open`: the Lead Checker's side of the link, its run controls and opening a customer from their initials, on `tests/konnect-live-mock/`.
+- `lead-checker-diary`: Remove from diary on the mock Diary in `tests/konnect-live-mock/live.html`, with look-alike appointments around the one to cancel.
 - `konnect-notes`: the real Konnect Notes script on `tests/konnect-notes-mock/`.
 - `link-all`: the three real scripts linked together on their real addresses. Run it after any change to the link.
 

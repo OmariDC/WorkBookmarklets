@@ -3696,6 +3696,10 @@ ${P} .sla-bkmeta, ${P} .sla-bknote { grid-column: 1 / 3; font-size: 11.5px; colo
 ${P} .sla-bkmeta { display: flex; flex-wrap: wrap; gap: 1px 10px; }
 ${P} .sla-bkmeta b.ok { color: var(--sla-ok); }
 ${P} .sla-bknote.warn { color: var(--sla-warn); font-weight: 600; }
+${P} .sla-bkbtns { display: inline-flex; gap: 6px; }
+${P} .sla-bkconfirm { grid-column: 1 / 3; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: var(--sla-bad-t); border-radius: 8px; padding: 7px 9px; font-size: 12px; }
+${P} .sla-bkconfirm > span { flex: 1 1 220px; }
+${P} .sla-sec.sla-danger { color: var(--wb-danger); border-color: #efb4b4; }
 ${P} .sla-day { background: var(--wb-surface); }
 ${P} .sla-day[data-tone="warn"] { color: var(--wb-text, #1c1c1e); font-weight: 600; }
 ${P} .sla-ckl { display: flex; align-items: center; gap: 7px; font-size: 12.5px; cursor: pointer; flex-wrap: wrap; }
@@ -4438,7 +4442,10 @@ const DESK_REQUEST_MAX_AGE_MS = 10 * 60 * 1000;
 // through window.__workToolsLinkTiming. verifyFirstMs: how long after a
 // booking its first check is due. verifyRetryMs: the gap before each later
 // try. verifyAnswerMs: how long an answer to one check is waited for.
-const LIVE_TIMING = { resendMs: 15000, downMs: 30000, tickMs: 1000, heartbeatMs: 10000, lostGraceMs: 2000, legacyBusyMs: 60000, verifyFirstMs: 180000, verifyRetryMs: 300000, verifyAnswerMs: 60000 };
+// unbookAnswerMs: how long Konnect Live is given to find or remove a
+// booking in its diary. unbookFoundMs: how long what it found can be
+// confirmed before it must be looked for again.
+const LIVE_TIMING = { resendMs: 15000, downMs: 30000, tickMs: 1000, heartbeatMs: 10000, lostGraceMs: 2000, legacyBusyMs: 60000, verifyFirstMs: 180000, verifyRetryMs: 300000, verifyAnswerMs: 60000, unbookAnswerMs: 120000, unbookFoundMs: 600000 };
 function liveTiming() {
 return { ...LIVE_TIMING, ...(window.__workToolsLinkTiming || {}) };
 }
@@ -5201,7 +5208,7 @@ return now - new Date(entry.bookedAt).getTime() >= timing.verifyFirstMs;
 // Pure. The entry to check next: one the owner asked for first, else the
 // longest booked of those due.
 function nextBookingCheck(entries, forced, now, timing) {
-const asked = entries.find((e) => forced.includes(e.id) && e.state !== 'checked');
+const asked = entries.find((e) => forced.includes(e.id) && e.state !== 'checked' && e.state !== 'removed');
 if (asked) return asked;
 const due = entries.filter((e) => isBookingCheckDue(e, now, timing));
 due.sort((a, b) => new Date(a.bookedAt).getTime() - new Date(b.bookedAt).getTime());
@@ -5211,7 +5218,34 @@ return due[0] || null;
 // Pure. A check goes only when the Lead Checker is idle, no batch is
 // waiting, sent or running, no other check is out and this tool is not busy.
 function canVerifyBooking(link, toolBusy) {
-return link.state === 'idle' && !link.sent && !link.running && !(link.queue && link.queue.length) && !link.verify && !toolBusy;
+return link.state === 'idle' && !link.sent && !link.running && !(link.queue && link.queue.length) && !link.verify && !link.unbook && !toolBusy;
+}
+
+// Pure. A diary removal goes on the same terms, and never beside a check.
+function canSendUnbook(link, toolBusy) {
+return canVerifyBooking(link, toolBusy);
+}
+
+// Pure. What the Lead Checker needs to find a booking in the diary, or
+// null when the entry does not say the day, the time, the customer and
+// the dealer. Entries written before the time was kept on its own carry
+// it at the end of their booking key ("... 2026-12-14 14:00 Face To Face").
+function unbookBookingFrom(entry) {
+if (!entry || typeof entry !== 'object') return null;
+const key = String(entry.bookingKey || '').match(/(\d{4})-(\d{1,2})-(\d{1,2}) (\d{1,2}:\d{2}) (Face To Face|Test Drive|Phone Call)\s*$/i);
+const long = String(entry.apptDate || '').match(/^(\d{1,2}) ([A-Za-z]+) (\d{4})$/);
+const month = key ? Number(key[2]) : (long ? MONTH_NAMES.findIndex((m) => m.toLowerCase() === long[2].toLowerCase()) + 1 : 0);
+const year = key ? Number(key[1]) : (long ? Number(long[3]) : 0);
+const day = key ? Number(key[3]) : (long ? Number(long[1]) : 0);
+const time = String(entry.apptTime || (key ? key[4] : '')).trim();
+const clean = (v) => String(v == null ? '' : v).replace(/[\t\r\n]+/g, ' ').trim();
+const booking = {
+name: clean(entry.name), fullName: clean(entry.fullName), dealer: clean(entry.dealer), diaryDealer: clean(entry.diaryDealer),
+year, month, day, time, type: clean(entry.diaryType || (key ? key[5] : '') || entry.apptType), person: clean(entry.person),
+appointmentId: entry.appointmentId == null ? '' : clean(entry.appointmentId)
+};
+if (!(booking.name || booking.fullName) || !(booking.dealer || booking.diaryDealer) || !(year > 2000) || !(month >= 1 && month <= 12) || !(day >= 1 && day <= 31) || !/^\d{1,2}:\d{2}$/.test(time)) return null;
+return booking;
 }
 
 // Pure. The results still not confirmed, in the owner's words.
@@ -5223,6 +5257,7 @@ return BOOKING_RESULTS.filter(([field]) => entry[field] !== true).map(([, label]
 // look) uses no try; a real answer does, and the last try without all
 // three makes it failed.
 function applyBookingAnswer(entry, answer, nowIso) {
+if (entry.state === 'removed') return entry;
 if (!answer || answer.ok !== true) {
 const refused = (entry.refused || 0) + 1;
 const why = answer && typeof answer.text === 'string' && answer.text ? answer.text : 'Konnect Live could not look.';
@@ -5245,8 +5280,10 @@ return cells.join('\t');
 }
 
 // Pure. The Bookings chip, or null with no bookings.
-function bookingsChip(entries) {
-if (!entries.length) return null;
+function bookingsChip(all) {
+if (!all.length) return null;
+const entries = all.filter((e) => e.state !== 'removed');
+if (!entries.length) return { label: `Bookings ${all.length} removed`, tone: '', detail: 'Every booking this shift was removed from the diary' };
 const checked = entries.filter((e) => e.state === 'checked').length;
 const failed = entries.filter((e) => e.state === 'failed').length;
 return { label: `Bookings ${checked} of ${entries.length} checked`, tone: failed ? 'warn' : (checked === entries.length ? 'ok' : ''), detail: failed ? `${failed} could not be confirmed on Konnect Live` : 'Bookings checked on Konnect Live: in the diary, outcome set and sent to the dealership' };
@@ -5284,6 +5321,27 @@ const stored = readStoredJson(BOOKING_CHECKS_KEY);
 if (!stored || !Array.isArray(stored.bookings)) return;
 const entries = freshBookingEntries(stored, now);
 if (entries.length !== stored.bookings.length) updateBookingChecks((fresh) => fresh);
+// A diary removal goes before any check, and nothing goes beside it.
+if (liveLink.unbook) {
+if (now - liveLink.unbook.at < timing.unbookAnswerMs) return;
+const lost = liveLink.unbook;
+liveLink.unbook = null;
+noteUnbookProblem(lost.id, lost.step === 'cancel'
+? 'Konnect Live did not say whether it was removed. Look at the diary on the Konnect Live tab before trying again.'
+: 'Konnect Live did not answer. Click Work Tools on the Konnect Live tab, then try again.');
+return;
+}
+if (liveLink.unbookWanted && liveLink.win && !liveLink.win.closed && canSendUnbook(liveLink, isToolBusyForBookings())) {
+const wanted = liveLink.unbookWanted;
+liveLink.unbookWanted = null;
+const entry = entries.find((e) => e.id === wanted.id);
+const booking = entry && entry.state !== 'removed' ? unbookBookingFrom(entry) : null;
+if (!booking) { if (entry) noteUnbookProblem(entry.id, 'This booking does not say its day, time and dealer, so it cannot be found in the diary. Remove it by hand on Konnect Live.'); return; }
+liveLink.unbook = { id: entry.id, step: wanted.step, at: now };
+liveLink.win.postMessage({ type: 'workTools:unbook', id: entry.id, step: wanted.step, diaryId: wanted.diaryId || '', booking }, LIVE_ORIGIN);
+renderTodaySummaryInPlace();
+return;
+}
 if (liveLink.verify) {
 if (now - liveLink.verify.at < timing.verifyAnswerMs) return;
 const unanswered = liveLink.verify.id;
@@ -5303,6 +5361,71 @@ liveLink.win.postMessage({ type: 'workTools:verify', id: entry.id, row: { name: 
 renderTodaySummaryInPlace();
 }
 
+function noteUnbookProblem(id, text) {
+updateBookingChecks((entries) => entries.map((e) => (e.id === id ? { ...e, unbookText: text, unbookAt: new Date().toISOString() } : e)));
+showToast(text, 8000);
+}
+
+// The Lead Checker's answer to a find or a remove. A removal is recorded
+// even when it comes after the wait ran out.
+function onBookingUnbooked(data) {
+const id = data.id == null ? null : String(data.id);
+if (id === null) return;
+const current = liveLink.unbook && liveLink.unbook.id === id ? liveLink.unbook : null;
+if (current) liveLink.unbook = null;
+const text = typeof data.text === 'string' && data.text ? data.text : '';
+if (data.removed === true) {
+if (liveLink.unbookFound && liveLink.unbookFound.id === id) liveLink.unbookFound = null;
+const at = new Date().toISOString();
+updateBookingChecks((entries) => entries.map((e) => {
+if (e.id !== id) return e;
+const next = { ...e, state: 'removed', removedAt: at, text: text || 'Removed from the diary on Konnect Live.' };
+delete next.unbookText;
+return next;
+}));
+showToast(text || 'Removed from the diary on Konnect Live.', 8000);
+} else if (current && data.step === 'find' && data.ok === true && data.found === true) {
+liveLink.unbookFound = { id, diaryId: data.diaryId == null ? '' : String(data.diaryId), text, at: Date.now() };
+updateBookingChecks((entries) => entries.map((e) => { if (e.id !== id) return e; const next = { ...e }; delete next.unbookText; return next; }));
+} else if (current || data.step === 'cancel') {
+noteUnbookProblem(id, text || 'Konnect Live could not look in the diary.');
+}
+renderTodaySummaryInPlace();
+pumpBookingChecks();
+}
+
+// Remove from diary: Konnect Live first finds the appointment and says what
+// it found; only Cancel this appointment then removes it.
+window._removeBooking = function(id) {
+const entry = loadBookingChecks().find((e) => e.id === id);
+if (!entry || entry.state === 'removed') return;
+if (!unbookBookingFrom(entry)) { noteUnbookProblem(id, 'This booking does not say its day, time and dealer, so it cannot be found in the diary. Remove it by hand on Konnect Live.'); return; }
+if (!isLiveLinked()) { showToast('Konnect Live is not open. Press Open Konnect Live first.'); return; }
+if ((liveLink.unbook && liveLink.unbook.id !== id) || (liveLink.unbookWanted && liveLink.unbookWanted.id !== id)) { showToast('Another booking is being looked for in the diary. Try again when it has finished.'); return; }
+if (liveLink.unbook) return;
+liveLink.unbookFound = null;
+liveLink.unbookWanted = { id, step: 'find' };
+if (!canSendUnbook(liveLink, isToolBusyForBookings())) showToast('Konnect Live is busy. The diary is looked at as soon as it is free.');
+pumpBookingChecks();
+renderTodaySummaryInPlace();
+};
+window._confirmRemoveBooking = function(id) {
+const found = liveLink.unbookFound;
+if (!found || found.id !== id) return;
+liveLink.unbookFound = null;
+if (Date.now() - found.at > liveTiming().unbookFoundMs) { showToast('That was found a while ago. Press Remove from diary again to look afresh.'); renderTodaySummaryInPlace(); return; }
+if (!isLiveLinked()) { showToast('Konnect Live is not open. Press Open Konnect Live first.'); renderTodaySummaryInPlace(); return; }
+liveLink.unbookWanted = { id, step: 'cancel', diaryId: found.diaryId };
+if (!canSendUnbook(liveLink, isToolBusyForBookings())) showToast('Konnect Live is busy. It is removed as soon as Konnect Live is free.');
+pumpBookingChecks();
+renderTodaySummaryInPlace();
+};
+window._keepBooking = function(id) {
+if (liveLink.unbookFound && liveLink.unbookFound.id === id) liveLink.unbookFound = null;
+if (liveLink.unbookWanted && liveLink.unbookWanted.id === id) liveLink.unbookWanted = null;
+renderTodaySummaryInPlace();
+};
+
 function onBookingVerified(data) {
 const id = data.id == null ? null : String(data.id);
 if (id === null) return;
@@ -5313,7 +5436,7 @@ pumpBookingChecks();
 
 // Check now, for one booking or (with no id) every one not yet checked.
 window._checkBookingNow = function(id) {
-const wanted = loadBookingChecks().filter((e) => e.state !== 'checked' && (!id || e.id === id)).map((e) => e.id);
+const wanted = loadBookingChecks().filter((e) => e.state !== 'checked' && e.state !== 'removed' && (!id || e.id === id)).map((e) => e.id);
 if (!wanted.length) return;
 liveLink.verifyForced = (liveLink.verifyForced || []).filter((x) => !wanted.includes(x)).concat(wanted);
 if (!isLiveLinked()) showToast('Konnect Live is not open. Press Open Konnect Live first.');
@@ -5326,7 +5449,8 @@ renderTodaySummaryInPlace();
 // finished (so the row carries its final Checked on kL), or every one when
 // all is asked for.
 function bookingsToCopy(entries, all) {
-return all ? entries.slice() : entries.filter((e) => !e.copiedAt && e.state !== 'waiting');
+const kept = entries.filter((e) => e.state !== 'removed');
+return all ? kept : kept.filter((e) => !e.copiedAt && e.state !== 'waiting');
 }
 
 // Copies the new rows and remembers them, so the next copy holds only what
@@ -5362,19 +5486,39 @@ const forced = liveLink.verifyForced || [];
 const rows = entries.map((e) => {
 const results = BOOKING_RESULTS.map(([field, label]) => `<span data-result="${field}">${label} ${e[field] === true ? '<b class="ok">✓</b>' : 'not yet'}</span>`).join('');
 const about = [e.dealer, e.apptType, e.apptDate].filter(Boolean).map((v) => `<span>${escapeHtml(v)}</span>`).join('');
+const removed = e.state === 'removed';
 const checking = !!(liveLink.verify && liveLink.verify.id === e.id);
-const note = checking ? 'Checking on Konnect Live now.'
+const unbooking = liveLink.unbook && liveLink.unbook.id === e.id ? liveLink.unbook : null;
+const unbookWaiting = !!(liveLink.unbookWanted && liveLink.unbookWanted.id === e.id);
+const found = liveLink.unbookFound && liveLink.unbookFound.id === e.id ? liveLink.unbookFound : null;
+const note = removed ? `${e.text || 'Removed from the diary on Konnect Live.'}${e.copiedAt ? ' Its row was already copied: take it off the sheet.' : ''}`
+: unbooking ? (unbooking.step === 'cancel' ? 'Removing it from the diary on Konnect Live...' : 'Looking for it in the diary on Konnect Live...')
+: unbookWaiting ? 'Waiting for Konnect Live to be free to look in the diary.'
+: e.unbookText ? e.unbookText
+: checking ? 'Checking on Konnect Live now.'
 : e.state === 'failed' ? (e.text || 'Could not be confirmed on Konnect Live.')
 : e.state === 'waiting' ? (forced.includes(e.id) ? 'Waiting for Konnect Live to be free.' : (e.text || 'Not checked yet. It is checked a few minutes after booking.'))
 : '';
-const button = e.state === 'checked' ? '' : `<button type="button" class="sla-sec" data-id="${escapeHtml(e.id)}" onclick="window._checkBookingNow(this.dataset.id)" ${checking ? 'disabled' : ''}>Check now</button>`;
-return `<div class="sla-bk" data-booking="${escapeHtml(e.id)}" data-state="${escapeHtml(e.state || '')}">
-<span class="sla-nm"><i>${escapeHtml(e.name || 'No name')}</i>${e.state === 'checked' ? '<span class="sla-tag done">Checked</span>' : (e.state === 'failed' ? '<span class="sla-tag warn">Check by hand</span>' : '')}${e.copiedAt ? '<span class="sla-tag" data-copied="1">Copied</span>' : ''}</span>${button}
-<span class="sla-bkmeta">${about}${results}</span>
-${note ? `<span class="sla-bknote${e.state === 'failed' ? ' warn' : ''}">${escapeHtml(note)}</span>` : ''}
+const busy = !!(checking || unbooking || found);
+const id = escapeHtml(e.id);
+const findable = !!unbookBookingFrom(e);
+const removeTitle = findable ? 'Finds this appointment in the Konnect Live diary and shows it to you before anything is cancelled' : 'This booking does not say its day and time, so remove it by hand on Konnect Live';
+const buttons = removed ? '' : `<span class="sla-bkbtns">${e.state === 'checked' ? '' : `<button type="button" class="sla-sec" data-id="${id}" data-act="check" onclick="window._checkBookingNow(this.dataset.id)" ${busy ? 'disabled' : ''}>Check now</button>`}`
++ (unbookWaiting ? `<button type="button" class="sla-sec" data-id="${id}" data-act="keep" onclick="window._keepBooking(this.dataset.id)">Stop</button>`
+: `<button type="button" class="sla-sec" data-id="${id}" data-act="remove" onclick="window._removeBooking(this.dataset.id)" title="${removeTitle}" ${busy || !findable ? 'disabled' : ''}>Remove from diary</button>`) + '</span>';
+const confirm = found ? `<span class="sla-bkconfirm" data-confirm="${id}"><span>Konnect Live has <b>${escapeHtml(found.text.replace(/^Found /, '').replace(/\.$/, ''))}</b>. Cancel this appointment?</span>
+<button type="button" class="sla-sec sla-danger" data-id="${id}" data-act="confirm" onclick="window._confirmRemoveBooking(this.dataset.id)">Cancel this appointment</button>
+<button type="button" class="sla-sec" data-id="${id}" data-act="keep" onclick="window._keepBooking(this.dataset.id)">Keep it</button></span>` : '';
+const tag = removed ? '<span class="sla-tag bad">Removed from diary</span>' : (e.state === 'checked' ? '<span class="sla-tag done">Checked</span>' : (e.state === 'failed' ? '<span class="sla-tag warn">Check by hand</span>' : ''));
+const warn = !removed && (e.state === 'failed' || (!!e.unbookText && !unbooking && !unbookWaiting));
+return `<div class="sla-bk" data-booking="${id}" data-state="${escapeHtml(e.state || '')}">
+<span class="sla-nm"><i>${escapeHtml(e.name || 'No name')}</i>${tag}${e.copiedAt ? '<span class="sla-tag" data-copied="1">Copied</span>' : ''}</span>${buttons}
+<span class="sla-bkmeta">${about}${removed ? '' : results}</span>
+${note ? `<span class="sla-bknote${warn ? ' warn' : ''}">${escapeHtml(note)}</span>` : ''}
+${confirm}
 </div>`;
 }).join('');
-const open = entries.some((e) => e.state !== 'checked');
+const open = entries.some((e) => e.state !== 'checked' && e.state !== 'removed');
 const toCopy = bookingsToCopy(entries, false).length;
 return `<div id="_slaBookings" class="sla-card">
 <div class="sla-cf"><span class="sla-small sla-grow">Each booking is checked on Konnect Live a few minutes after it is made.</span>
@@ -5430,6 +5574,18 @@ check('a checked row gets Y in the seventh cell', bookingSheetRow(entry({ state:
 check('any other row has it empty, whatever it held', [bookingSheetRow(entry({})).split('\t')[6], bookingSheetRow(entry({ state: 'failed', row: 'a\tb\tc\td\te\tf\tY\th' })).split('\t')[6], bookingSheetRow(entry({})).split('\t').length], ['', '', 8]);
 check('entries older than a shift, or with no time, are dropped', freshBookingEntries({ bookings: [entry({}), entry({ id: 'bk-old', bookedAt: iso(t0 - 13 * 3600000) }), entry({ id: 'bk-none', bookedAt: '' }), null] }, t0 + 1000).map((e) => e.id), ['bk-1']);
 check('the chip counts checked of all', [bookingsChip([entry({ state: 'checked' }), entry({ state: 'checked' }), entry({})]).label, bookingsChip([entry({ state: 'failed' })]).tone, bookingsChip([])], ['Bookings 2 of 3 checked', 'warn', null]);
+check('a removed booking is not counted, copied, checked or changed by an answer', [
+bookingsChip([entry({ state: 'checked' }), entry({ state: 'removed' })]).label, bookingsChip([entry({ state: 'removed' })]).label,
+bookingsToCopy([entry({ id: 'a', state: 'removed' }), entry({ id: 'b', state: 'checked' })], false).map((e) => e.id), bookingsToCopy([entry({ id: 'a', state: 'removed', copiedAt: 'T' })], true).length,
+nextBookingCheck([entry({ state: 'removed' })], ['bk-1'], t0, timing), applyBookingAnswer(entry({ state: 'removed' }), all, iso(t0)).state
+], ['Bookings 1 of 1 checked', 'Bookings 1 removed', ['b'], 0, null, 'removed']);
+check('no check goes while a diary removal is out, and no removal beside a check', [canVerifyBooking({ ...idle, unbook: { id: 'bk-1' } }, false), canSendUnbook({ ...idle, verify: { id: 'bk-1' } }, false), canSendUnbook(idle, false)], [false, false, true]);
+const kept = { id: 'bk-2', name: 'Jo Example', fullName: 'Mr Jo Example', dealer: 'Preston', diaryDealer: 'Stellantis &You Preston', apptDate: '14 December 2026', apptTime: '14:00', diaryType: 'Face To Face', person: 'Sam Tester', appointmentId: 4411, bookingKey: 'lead-1 2026-12-14 14:00 Face To Face' };
+check('a booking is sent to the diary with what finds it', unbookBookingFrom(kept), { name: 'Jo Example', fullName: 'Mr Jo Example', dealer: 'Preston', diaryDealer: 'Stellantis &You Preston', year: 2026, month: 12, day: 14, time: '14:00', type: 'Face To Face', person: 'Sam Tester', appointmentId: '4411' });
+const fromKey = unbookBookingFrom({ id: 'bk-3', name: 'Jo Example', dealer: 'Preston', apptDate: '14 December 2026', apptType: 'Face to Face', bookingKey: 'lead-1 2026-12-14 9:30 Test Drive' });
+check('an older entry gives its day, time and type from the booking key', fromKey && [fromKey.year, fromKey.month, fromKey.day, fromKey.time, fromKey.type, fromKey.person, fromKey.appointmentId], [2026, 12, 14, '9:30', 'Test Drive', '', '']);
+check('the day from the sheet date when the key has none', (unbookBookingFrom({ name: 'Jo Example', dealer: 'Preston', apptDate: '5 January 2027', apptTime: '10:00' }) || {}).month, 1);
+check('no time, no day, no dealer or no name: it cannot be found', [unbookBookingFrom({ name: 'Jo Example', dealer: 'Preston', apptDate: '14 December 2026' }), unbookBookingFrom({ name: 'Jo Example', dealer: 'Preston', apptTime: '10:00' }), unbookBookingFrom({ ...kept, dealer: '', diaryDealer: '' }), unbookBookingFrom({ ...kept, name: '', fullName: '' }), unbookBookingFrom(null)], [null, null, null, null, null]);
 if (failures.length > 0) {
 reportSelfTestFailure('SLA Manager booking-check self-test FAILED:\n' + failures.join('\n'));
 } else {
@@ -5502,6 +5658,8 @@ showToast(typeof data.text === 'string' && data.text ? data.text : (data.ok ? 'O
 saveReviewDecisions(data.tsv);
 } else if (data.type === 'workTools:verified') {
 onBookingVerified(data);
+} else if (data.type === 'workTools:unbooked') {
+onBookingUnbooked(data);
 }
 }
 
@@ -7988,9 +8146,12 @@ if (liveLink.sent && liveLink.sent.batch.from === 'manager') liveLink.sent = nul
 // Bookings still to be checked are kept for next time; the checked go.
 liveLink.verify = null;
 liveLink.verifyForced = [];
+liveLink.unbook = null;
+liveLink.unbookWanted = null;
+liveLink.unbookFound = null;
 try {
 const kept = readStoredJson(BOOKING_CHECKS_KEY);
-if (kept && Array.isArray(kept.bookings)) localStorage.setItem(BOOKING_CHECKS_KEY, JSON.stringify({ ...kept, bookings: kept.bookings.filter((e) => !e || e.state !== 'checked') }));
+if (kept && Array.isArray(kept.bookings)) localStorage.setItem(BOOKING_CHECKS_KEY, JSON.stringify({ ...kept, bookings: kept.bookings.filter((e) => !e || (e.state !== 'checked' && e.state !== 'removed')) }));
 } catch (error) { /* left as it is */ }
 
 // The lead card results and the queue snapshot go. The assignment log keeps

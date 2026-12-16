@@ -2646,6 +2646,14 @@
       dealer: cells[0],
       apptType: cells[3],
       apptDate: cells[2],
+      // What finds the appointment again in the Konnect Live diary, for
+      // Remove from diary in SLA Manager: the lead's own dealer and name,
+      // the time, Konnect's type and the person it was booked with.
+      diaryDealer: normaliseText(facts && facts.dealer),
+      fullName: normaliseText(facts && facts.name),
+      apptTime: /^\d{1,2}:\d{2}$/.test(normaliseText(facts && facts.time)) ? normaliseText(facts.time) : '',
+      diaryType: normaliseText(facts && facts.diaryType),
+      person: normaliseText(facts && facts.person),
       row,
       bookedAt: new Date(now).toISOString(),
       state: 'waiting',
@@ -2686,11 +2694,12 @@
   /* Notes a booking the tool has just put in the diary. Storage can be full
      or blocked, and that must never stop the booking, so any failure only
      means there is no automatic check. Returns whether it was noted. */
-  function recordBookingCheck(draft, plan) {
+  function recordBookingCheck(draft, plan, person) {
     if (!ownerTools() || !draft || !plan || draft.key === INBOUND_KEY) return false;
     try {
-      const facts = sheetFactsFor(draft);
-      if (!facts) return false;
+      const sheetFacts = sheetFactsFor(draft);
+      if (!sheetFacts) return false;
+      const facts = { ...sheetFacts, time: plan.time, person: person || '' };
       const now = Date.now();
       const entry = buildBookingCheck(facts, leadContact(), `${draft.key} ${diaryKey(plan)}`, now);
       let stored = null;
@@ -2702,12 +2711,26 @@
     }
   }
 
+  /* Adds Konnect's appointment number to the booking just noted, once the
+     lead shows it. Only ever a help in finding it again, so any failure is
+     ignored. */
+  function noteBookingAppointment(draft, plan, appointmentId) {
+    if (!ownerTools() || !draft || !plan || !appointmentId) return;
+    try {
+      const key = `${draft.key} ${diaryKey(plan)}`;
+      const stored = JSON.parse(localStorage.getItem(BOOKING_CHECKS_KEY));
+      if (!stored || !Array.isArray(stored.bookings)) return;
+      const bookings = stored.bookings.map((item) => (item && item.bookingKey === key ? { ...item, appointmentId: String(appointmentId) } : item));
+      localStorage.setItem(BOOKING_CHECKS_KEY, JSON.stringify({ ...stored, bookings }));
+    } catch (error) { /* left without it */ }
+  }
+
   function bookingCheckSelfTest() {
     const failures = [];
     const check = (name, got, want) => { if (got !== want) failures.push(`${name}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); };
     const now = Date.parse('2026-11-13T10:00:00Z');
     const hour = 60 * 60 * 1000;
-    const facts = { dealer: 'Stellantis &You Preston', name: 'Mr Jo Example', year: 2026, month: 11, day: 14, diaryType: 'Face To Face', condition: 'used', inDiary: true };
+    const facts = { dealer: 'Stellantis &You Preston', name: 'Mr Jo Example', year: 2026, month: 11, day: 14, diaryType: 'Face To Face', condition: 'used', inDiary: true, time: '14:00', person: 'Sam Tester' };
     const entry = buildBookingCheck(facts, { email: ' jo@example.com ', phone: '07700 900123' }, 'lead-1 2026-11-14 14:00 Face To Face', now, 'abc');
     check('id', entry.id, `bk-${now}-abc`);
     check('a random id when none is given', /^bk-\d+-[a-z0-9]+$/.test(buildBookingCheck(facts, {}, 'k', now).id), true);
@@ -2719,6 +2742,8 @@
     check('eight cells', entry.row.split('\t').length, 8);
     check('Checked on kL is empty', entry.row.split('\t')[6], '');
     check('booked time', entry.bookedAt, '2026-11-13T10:00:00.000Z');
+    check('what finds it in the diary', [entry.diaryDealer, entry.fullName, entry.apptTime, entry.diaryType, entry.person].join('|'), 'Stellantis &You Preston|Mr Jo Example|14:00|Face To Face|Sam Tester');
+    check('no time or person given', [buildBookingCheck({ ...facts, time: 'soon', person: '' }, {}, 'k', now).apptTime, buildBookingCheck({ ...facts, person: undefined }, {}, 'k', now).person].join('|'), '|');
     check('starts waiting', [entry.state, entry.tries, entry.checkedAt, entry.appointment, entry.outcome, entry.sent, entry.text].join('|'), 'waiting|0|||||');
     check('no contact details', [buildBookingCheck(facts, null, 'k', now).email, buildBookingCheck(facts, null, 'k', now).phone].join('|'), '|');
 
@@ -3091,7 +3116,7 @@
     }
     draft.diaryRepeat = false;
     const moved = draft.diaryBooked && draft.diaryBooked !== diaryKey(plan)
-      ? ' The earlier diary appointment for this booking is still there, so remove it by hand.' : '';
+      ? ' The earlier diary appointment for this booking is still there: remove it with Remove from diary under Bookings in SLA Manager, or by hand.' : '';
     const run = { stopped: false };
     diaryRun = run;
     const say = (kind, text) => {
@@ -3160,13 +3185,15 @@
       }, 6000);
       draft.diaryBooked = diaryKey(plan);
       saveDraftNow();
-      const toCheck = recordBookingCheck(draft, plan)
+      const toCheck = recordBookingCheck(draft, plan, free.person)
         ? ' Konnect Live will be checked in a few minutes (see Bookings in SLA Manager).' : '';
       say('ok', 'In the diary. Setting the outcome...');
       const outcomeProblem = !closed ? 'the diary did not close' : await setLeadOutcome(draft, plan);
       // Only what is left of the watch is waited for, and only when the
       // tick has still not shown by the time the outcome is set.
       const unconfirmed = (await inDiaryLater) ? '' : ' The green tick has not shown on the lead\'s tab yet: check it is in the diary.';
+      const appointmentNow = (leadScopeActivity(state.target) || {}).SalesAppointmentID || 0;
+      if (toCheck && appointmentNow && appointmentNow !== appointmentBefore) noteBookingAppointment(draft, plan, appointmentNow);
       if (outcomeProblem) {
         say('warn', `Diary booked: ${plan.label}, ${plan.type}${who}. Outcome not set: ${outcomeProblem}.${moved}${unconfirmed}`);
         showToast(`Diary booked. Set the outcome by hand: ${outcomeProblem}${toCheck && '.'}${toCheck}`);
