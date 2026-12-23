@@ -61,7 +61,8 @@ function renderSla(){
  document.getElementById('view').innerHTML='<table class="table"><tbody><tr>'+['Customer','Registration','Source','Campaign','Created','Received','SLA Date','Status','Assign'].map(h=>'<th>'+h+'</th>').join('')+'</tr>'+
  LEADS.map((l,i)=>'<tr>'+[0,1,2,3,4,5,6,7].map(c=>c===0?'<td><a href="javascript:void 0" onclick="openModal('+i+')">'+l[0]+'</a></td>':'<td>'+l[c]+'</td>').join('')+'<td>'+(l[8]?l[8]:'<div class="dropdown ng-scope"><ul class="dropdown-menu">'+AGENTS.map(a=>'<li onclick="assign('+i+',\\''+a.DisplayText+'\\')">x '+a.DisplayText+'</li>').join('')+'</ul></div>')+'</td></tr>').join('')+'</tbody></table>';
 }
-window.assign=(i,name)=>{setTimeout(()=>{LEADS[i][8]=name;renderSla();},window.ASSIGN_DELAY||150);};
+// IN_QUEUE: leads Konnect will not assign, with the notice it shows.
+window.assign=(i,name)=>{if(window.IN_QUEUE&&window.IN_QUEUE[i]){setTimeout(()=>{let c=document.getElementById('toast-container');if(!c){c=document.createElement('div');c.id='toast-container';c.className='toast-bottom-right';c.style.cssText='position:fixed;bottom:10px;right:10px';document.body.appendChild(c);}const n=document.createElement('div');n.className='toast toast-warning';n.innerHTML='<div class="toast-message">'+window.IN_QUEUE[i]+'</div>';c.appendChild(n);setTimeout(()=>n.remove(),4000);},150);return;}setTimeout(()=>{LEADS[i][8]=name;renderSla();},window.ASSIGN_DELAY||150);};
 // Switches: how slowly the pop-up closes and fills; leads whose pop-up is
 // blank the first time; leads shown with no labelled rows; a lead whose
 // pop-up shows somebody else.
@@ -76,7 +77,7 @@ window.openModal=(i)=>{const l=LEADS[i];window.OPENED[i]=(window.OPENED[i]||0)+1
   m.querySelector('.close').onclick=close;};
  m.innerHTML='<button class="close">x</button>';m.querySelector('.close').onclick=close;
  document.body.appendChild(m); if(window.MODAL_FILL_DELAY) setTimeout(fill,window.MODAL_FILL_DELAY); else fill();};
-function renderQueue(){document.getElementById('view').innerHTML='<div title="Filter by Module"><span class="ng-binding">Customer Hub</span></div><button ng-click="ClearQueues()" onclick="window.CLEARED=(window.CLEARED||0)+1;if(!window.CLEAR_DOES_NOTHING)LEADS.forEach(l=>l[8]=null)">Clear Queues</button><ul>'+AGENTS.map((a,i)=>'<li ng-repeat="agent in fullqueue | filter: filterMessages"><div class="queueitem panel-heading"><div style="font-weight:bold">'+a.DisplayText+(window.QUEUE_SUFFIX||'')+'</div></div><ul class="list-group">'+(i===0?'<li class="queueitem list-group-item"><span title="Fay Fields | fay@example.com | 07700900004">Fay</span></li>':'')+((window.QUEUE_DONE||{})[i]||[]).map(d=>'<li class="queueitem list-group-item" style="background-color: rgb(244, 244, 244);"><span title="'+d+'">done</span></li>').join('')+'</ul></li>').join('')+'</ul>';}
+function renderQueue(){document.getElementById('view').innerHTML='<div title="Filter by Module"><span class="ng-binding">Customer Hub</span></div><button ng-click="ClearQueues()" onclick="window.CLEARED=(window.CLEARED||0)+1;if(!window.CLEAR_DOES_NOTHING)LEADS.forEach(l=>l[8]=null)">Clear Queues</button><ul>'+AGENTS.map((a,i)=>'<li ng-repeat="agent in fullqueue | filter: filterMessages"><div class="queueitem panel-heading"><div style="font-weight:bold">'+a.DisplayText+(window.QUEUE_SUFFIX||'')+'</div></div><ul class="list-group">'+(window.QUEUE_ROWS?(window.QUEUE_ROWS[i]||[]).map(r=>'<li class="queueitem list-group-item"'+(r.done?' style="background-color: rgb(244, 244, 244);"':'')+'><span title="'+r.t+'">x</span></li>').join(''):(i===0?'<li class="queueitem list-group-item"><span title="Fay Fields | fay@example.com | 07700900004">Fay</span></li>':'')+((window.QUEUE_DONE||{})[i]||[]).map(d=>'<li class="queueitem list-group-item" style="background-color: rgb(244, 244, 244);"><span title="'+d+'">done</span></li>').join(''))+'</ul></li>').join('')+'</ul>';}
 // The Pending Customers page: its count, then every column as plain text.
 // PENDING_DELAY is how long the page takes to show.
 window.PENDING=[];
@@ -135,6 +136,88 @@ const EXPECTED = {
   'mr alex sample': '07700900001 / alex@example.com', 'mrs sam buyer': '07700900002 / sam@example.com', 'jo example': 'jo@example.com',
   'miss fay fields': '07700900004 / fay@example.com', 'dr gus green': '07700900005 / gus@example.com', 'dan davis': '07700900006 / dan@example.com', 'eve evans': '07700900007 / eve@example.com'
 };
+
+// Leads in a queue that will not present: found by reading the queues and
+// by Konnect's notice when assigning, shown with their details, kept out of
+// assign runs, and gone once the list shows them assigned.
+async function stuckLeads() {
+  console.log('\nStuck leads');
+  const t = await open(() => {
+    window.QUEUE_SUFFIX = ' P';
+    // Bravo: Alex, unassigned on the list. Alpha: Fay (theirs, passed over)
+    // and Dan (unassigned).
+    window.QUEUE_ROWS = {
+      0: [{ t: 'Done One | done1@example.com | ', done: true }, { t: 'Miss Fay Fields | fay@example.com | 07700900004', done: false }, { t: 'Dan Davis | | 447700900006', done: false }, { t: 'Done Two | done2@example.com | ', done: true }],
+      1: [{ t: 'Mr Alex Sample | alex@example.com | 07700900001', done: false }]
+    };
+    window.IN_QUEUE = { 1: "This lead is already in Agent Charlie P's queue", 4: 'Customer already in queue for Agent Charlie.' };
+    window.copied = [];
+  });
+  await t.page.evaluate(() => { navigator.clipboard.writeText = async (text) => { window.copied.push(text); }; });
+  await openPanel(t.page);
+  const chip = () => t.page.evaluate(() => { const c = document.querySelector('#_slaTodaySummary .sla-chip[data-kind="stuck"]'); return c ? `${c.textContent.trim()} ${c.className.replace('sla-chip', '').trim()}` : ''; });
+  const card = () => t.page.evaluate(() => Array.from(document.querySelectorAll('#_slaStuck .sla-stk')).map((r) => ({
+    name: r.querySelector('.sla-nm i').textContent, tag: r.querySelector('.sla-tag').textContent, state: r.dataset.state,
+    where: r.querySelector('.sla-bknote').textContent, number: (r.querySelector('[data-field="number"] b') || {}).textContent || '', email: (r.querySelector('[data-field="email"] b') || {}).textContent || '',
+    reg: (r.querySelector('[data-field="reg"] b') || {}).textContent || '', when: r.querySelector('.sla-bkmeta:last-child').textContent })));
+
+  check('the queue read finds them: Stuck 3 in Today, amber while only seen once', (await chip()) === 'Stuck 3 warn', await chip());
+  const alpha = await t.page.evaluate(() => { const b = Array.from(document.querySelectorAll('.sla-stuck')).find((x) => x.closest('label').textContent.includes('Agent Alpha')); return b ? `${b.textContent} | ${b.title}` : ''; });
+  check('an agent\'s badge names their stuck leads and numbers', /^2 stuck \| In their queue but not presenting: Miss Fay Fields 07700 900004, Dan Davis 07700 900006\. /.test(alpha), alpha);
+
+  // An assign by hand in Konnect's own menu, refused.
+  await t.page.evaluate(() => { document.querySelectorAll('#view tbody tr')[5].querySelector('.dropdown-menu li').click(); });
+  await waitFor(t.page, () => /Konnect says/.test((document.getElementById('_slaLinkToast') || {}).textContent || ''), null, 5000);
+  check('a pick by hand that Konnect refuses is caught, with the agent it names', /^Konnect says Dr Gus Green is already in Agent Charlie's queue\. Their details are under Stuck, in Today\.$/.test(await toast(t.page)), await toast(t.page));
+
+  // A run: Sam is refused; the rest go through.
+  await t.page.evaluate(() => { window._quickAssignSlaTile(null, false, false); });
+  // The per-lead log is cleared when the panel redraws after the run.
+  await waitFor(t.page, () => /Konnect says/.test((document.getElementById('assignResultsLog') || {}).textContent || '') && /Eve Evans/.test(document.getElementById('assignResultsLog').textContent), null, 30000);
+  const log = await t.page.evaluate(() => document.getElementById('assignResultsLog').textContent);
+  await waitFor(t.page, () => /Konnect would not assign/.test((document.getElementById('_slaLinkToast') || {}).textContent || ''), null, 30000);
+  await idle(t.page);
+  check('a run puts Konnect\'s notice with the lead it was about', /Mrs Sam Buyer → Agent \w+ \(Konnect says it is already in Agent Charlie P's queue: see Stuck, in Today\)/.test(log), log);
+  check('and leaves out the unassigned leads already in a queue', /Eve Evans/.test(log) && !/Dan Davis|Alex Sample/.test(log) && await t.page.evaluate(() => LEADS[0][8] === null && LEADS[5][8] === null), log);
+  check('and says so when it ends', /^Konnect would not assign 1 lead: already in a queue\./.test(await toast(t.page)), await toast(t.page));
+  const summary = await t.page.evaluate(() => document.getElementById('assignResultsSummary').textContent.trim());
+  check('the summary counts it as already in a queue, not failed, with no retry', summary === '⚠ 2 assigned, 1 already in a queue (see Stuck)', summary);
+
+  await t.page.evaluate(() => { if (!document.getElementById('_slaStuck')) window._toggleTodayDetail('stuck'); });
+  let rows = await card();
+  const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
+  check('the Stuck card lists all five', rows.map((r) => r.name).sort().join() === 'Dan Davis,Dr Gus Green,Miss Fay Fields,Mr Alex Sample,Mrs Sam Buyer', rows.map((r) => r.name));
+  check('each with the number, email and reg to search by', !!byName['Mr Alex Sample'] && byName['Mr Alex Sample'].number === '07700 900001' && byName['Mr Alex Sample'].email === 'alex@example.com' && byName['Mr Alex Sample'].reg === 'AB12CDE' && !!byName['Dan Davis'] && byName['Dan Davis'].number === '07700 900006', byName);
+  check('and where it is and why', !!byName['Mrs Sam Buyer'] && /^In Agent Bravo P's queue \(row 1\), but unassigned on the SLA list/.test(byName['Mr Alex Sample'].where) && /^In Agent Alpha P's queue \(row 2\), passed over/.test(byName['Miss Fay Fields'].where) && /^Konnect would not assign it: it is in Agent Charlie P's queue\. It said: "This lead is already in Agent Charlie P's queue"$/.test(byName['Mrs Sam Buyer'].where), rows.map((r) => r.where));
+  check('seen once is checking, a refusal is refused', !!byName['Dr Gus Green'] && byName['Dan Davis'].tag === 'Checking' && /may only be an agent opening it/.test(byName['Dan Davis'].when) && byName['Dr Gus Green'].tag === 'Refused', rows.map((r) => [r.name, r.tag, r.when]));
+
+  await t.page.click('#_slaStuck .sla-stk[data-stuck*="Alex"] [data-copy="phone"]');
+  await t.page.click('#_slaStuck .sla-stk[data-stuck*="Alex"] [data-copy="all"]');
+  await sleep(200);
+  const copied = await t.page.evaluate(() => window.copied);
+  check('Copy gives the number, and Copy details everything to search by', copied[0] === '07700900001' && /^Name: Mr Alex Sample\nNumber: 07700900001\nEmail: alex@example\.com\nReg: AB12CDE\nSource: Customer First\n/.test(copied[1] || ''), copied);
+
+  // Two minutes later still there: stuck.
+  await t.page.evaluate(() => { const s = JSON.parse(localStorage.getItem('_slaStuckLeads')); s.leads.forEach((r) => { r.firstSeen -= 3 * 60000; }); localStorage.setItem('_slaStuckLeads', JSON.stringify(s)); });
+  await t.page.click('#_slaStuck [data-act="read"]');
+  await sleep(500);
+  await idle(t.page);
+  await waitFor(t.page, () => !!document.getElementById('_slaStuck'), null, 5000);
+  rows = await card();
+  check('read again two minutes on and still there: stuck, and the chip goes red', rows.filter((r) => r.state === 'stuck').map((r) => r.name).sort().join() === 'Dan Davis,Miss Fay Fields,Mr Alex Sample' && rows.filter((r) => r.state === 'refused').length === 2 && /^Stuck 5 bad$/.test(await chip()), [rows.map((r) => [r.name, r.state]), await chip()]);
+
+  // Konnect catches up and shows Alex assigned: sorted, so gone.
+  await t.page.evaluate(() => { LEADS[0][8] = 'Agent Bravo'; window.QUEUE_ROWS[1] = []; renderSla(); return window._refreshLeadsAndPanel(); });
+  await idle(t.page);
+  await t.page.evaluate(() => { if (!document.getElementById('_slaStuck')) window._toggleTodayDetail('stuck'); });
+  rows = await card();
+  check('a lead the list now shows assigned leaves the list', !rows.some((r) => r.name === 'Mr Alex Sample') && rows.length === 4, rows.map((r) => r.name));
+  check('the stuck leads are kept in storage for the shift only, with their details', await t.page.evaluate(() => { const s = JSON.parse(localStorage.getItem('_slaStuckLeads')); return !!s.savedAt && s.leads.length >= 4; }));
+  await t.page.evaluate(() => window._slaResetBookmarklet());
+  check('Clear & Stop removes them and stops watching for notices', await t.page.evaluate(() => localStorage.getItem('_slaStuckLeads') === null && !window.__slaNoticeWatch));
+  check('no page errors', t.errors.length === 0, t.errors);
+  await t.context.close();
+}
 
 async function popUps() {
   console.log('\nCustomer pop-ups');
@@ -1099,6 +1182,7 @@ try {
   await bothLists();
   await reloadedPage();
   await fairShare();
+  await stuckLeads();
   await startMyDay();
   await rescue();
   await layoutAndMenus();

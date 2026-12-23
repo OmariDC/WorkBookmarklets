@@ -830,12 +830,163 @@ const last = done.lastIndexOf(true);
 return done.map((isDone, i) => (!isDone && i > first && i < last && first !== -1 ? i + 1 : 0)).filter(Boolean);
 }
 
-// Pure. "Agent Alpha has 1 lead stuck in the queue (row 2)." per agent.
-function stuckQueueText(agents) {
-return agents.filter((a) => a.stuckRows && a.stuckRows.length).map((a) => {
-const n = a.stuckRows.length;
-return `${a.agentName} has ${n} lead${n === 1 ? '' : 's'} stuck in the queue (row${n === 1 ? '' : 's'} ${a.stuckRows.join(', ')}). It has not presented, so ask them to open it.`;
-}).join(' ');
+// ===================================================================
+// STUCK LEADS
+//
+// A lead Konnect will not present: it sits in an agent's queue still to
+// do while the list shows it unassigned (assigning it gets Konnect's
+// "already in ... queue" notice), or it was passed over in their queue.
+// The only way in is to search for the customer on the agent desktop, so
+// each is shown with its details to copy. An agent opening a lead looks the
+// same for a moment (Konnect takes their name off before the queue catches
+// up), so a lead stays "checking" until a later read still shows it.
+// ===================================================================
+
+const STUCK_LEADS_KEY = '_slaStuckLeads';
+const STUCK_CONFIRM_MS = 2 * 60000;
+
+// Pure. The last 10 digits of a number, or '' when it has fewer.
+function phoneKey(value) {
+const digits = String(value || '').replace(/\D/g, '');
+return digits.length >= 10 ? digits.slice(-10) : '';
+}
+
+// Pure. The list leads a queue row is for: the same number or email.
+// lists: [{ list: PAGE_SLA or PAGE_PENDING, leads }].
+function listLeadsForQueueRow(row, lists) {
+const phone = phoneKey(row.phone);
+const email = String(row.email || '').trim().toLowerCase();
+const found = [];
+(lists || []).forEach(({ list, leads }) => (leads || []).forEach((lead) => {
+const phones = [lead.phone, lead.mobile, lead.landline].map(phoneKey).filter(Boolean);
+if ((phone && phones.includes(phone)) || (email && String(lead.email || '').trim().toLowerCase() === email)) found.push({ list, lead });
+}));
+return found;
+}
+
+// Pure. A stuck lead's details: from its lead on a list when there is one,
+// else from the queue row.
+function stuckDetails(match, row) {
+const lead = match ? match.lead : {};
+row = row || {};
+return {
+list: match ? match.list : '',
+leadKey: match ? String(lead.key || '') : '',
+name: String(lead.name || row.name || '').trim(),
+phone: String(lead.phone || lead.mobile || lead.landline || row.phone || '').replace(/\s+/g, ''),
+email: String(lead.email || row.email || '').trim(),
+reg: String(lead.registration || lead.reg || '').trim(),
+source: String(lead.source || lead.callbackType || '').trim(),
+campaign: String(lead.campaign || '').trim()
+};
+}
+
+// Pure. The stuck leads one Queue read shows. agents: each with agentName
+// and rows (name, email, phone, done), top row first.
+function stuckLeadsFrom(agents, lists) {
+const found = [];
+(agents || []).forEach((a) => {
+const rows = a.rows || [];
+const passed = stuckQueueRows(rows.map((r) => !!r.done));
+rows.forEach((row, i) => {
+if (row.done) return;
+const matches = listLeadsForQueueRow(row, lists);
+const unassigned = matches.find((m) => !m.lead.assigned);
+if (!unassigned && !passed.includes(i + 1)) return;
+const match = unassigned || matches[0] || null;
+const details = stuckDetails(match, row);
+const elsewhere = matches.find((m) => m.lead.assigned && !queueEntryForAgent(m.lead.agentName, [{ agentName: a.agentName }]));
+found.push({
+id: details.leadKey ? `${details.list}|${details.leadKey}` : `q|${queueItemId(row.email, row.phone)}`,
+agent: a.agentName, row: i + 1, why: unassigned ? 'unassigned' : 'passed',
+shownAs: elsewhere ? elsewhere.lead.agentName : '',
+...details
+});
+});
+});
+return found;
+}
+
+// Pure. The stuck leads after a Queue read at nowMs. One first seen is
+// "checking" until a read at least STUCK_CONFIRM_MS later still shows it.
+// One this read does not show has gone, unless Konnect refused to assign
+// it: the Queue page shows only each agent's last 10 rows.
+function mergeStuckLeads(stored, found, nowMs) {
+const before = new Map(((stored && stored.leads) || []).map((r) => [r.id, r]));
+const leads = found.map((r) => {
+const old = before.get(r.id);
+const firstSeen = old && old.why !== 'refused' && old.firstSeen ? old.firstSeen : nowMs;
+return { ...r, notice: (old && old.notice) || '', noticeAt: (old && old.noticeAt) || 0, firstSeen, lastSeen: nowMs, state: nowMs - firstSeen >= STUCK_CONFIRM_MS ? 'stuck' : 'checking' };
+});
+before.forEach((old, id) => {
+if (old.notice && !leads.some((r) => r.id === id)) leads.push({ ...old, why: 'refused', state: 'refused', row: 0 });
+});
+return { savedAt: new Date(nowMs).toISOString(), readAt: nowMs, leads };
+}
+
+// Pure. Konnect would not assign a lead and said it is in a queue. entry:
+// list, leadKey, details (from stuckDetails) and the notice.
+function addStuckRefusal(stored, entry, nowMs) {
+const leads = ((stored && stored.leads) || []).slice();
+const id = `${entry.list}|${entry.leadKey}`;
+const i = leads.findIndex((r) => r.id === id);
+const said = { notice: entry.notice.text, noticeAt: nowMs };
+if (i >= 0) leads[i] = { ...leads[i], ...said, agent: leads[i].agent || entry.notice.agent };
+else leads.push({ id, why: 'refused', state: 'refused', agent: entry.notice.agent, row: 0, shownAs: '', ...entry.details, ...said, firstSeen: nowMs, lastSeen: nowMs });
+return { ...(stored || {}), savedAt: new Date(nowMs).toISOString(), leads };
+}
+
+// Pure. The stuck leads still worth showing. One the list now shows as
+// assigned has been sorted out, and one Konnect refused that has left its
+// list has gone. lists: only lists that have been read.
+function liveStuckLeads(stored, lists) {
+const byList = new Map((lists || []).map(({ list, leads }) => [list, new Map((leads || []).map((l) => [l.key, l]))]));
+return ((stored && stored.leads) || []).filter((r) => {
+if (!r.leadKey || !byList.has(r.list)) return true;
+const lead = byList.get(r.list).get(r.leadKey);
+if (!lead) return r.why !== 'refused';
+return r.why === 'passed' || !lead.assigned;
+});
+}
+
+// Pure. Konnect's notice that a lead is already in a queue, with the agent
+// it names when it names one. null for any other notice.
+function queueNoticeFrom(text) {
+const clean = String(text || '').replace(/\s+/g, ' ').trim();
+if (!/\bqueue\b/i.test(clean)) return null;
+const named = clean.match(/\bin\s+(?:the\s+)?([A-Za-z][A-Za-z'’ .-]{0,60}?)(?:'s|’s)?\s+queue\b/i) || clean.match(/\bqueue\s+(?:of|for)\s+([A-Za-z][A-Za-z'’ .-]{0,60}?)\s*(?:[.,!]|$)/i);
+const agent = named ? named[1].trim().replace(/(?:'s|’s)$/i, '') : '';
+return { text: clean.slice(0, 200), agent: /^(a|an|another|someone|their|the|this|that|your|agent|my)$/i.test(agent) ? '' : agent };
+}
+
+// Pure. Said after a Queue read: who is stuck where.
+function stuckLeadsToast(leads) {
+const inQueues = (leads || []).filter((r) => r.why !== 'refused');
+if (!inQueues.length) return '';
+const n = inQueues.length;
+const named = inQueues.slice(0, 3).map((r) => `${r.name || 'a customer'} (${r.agent})`).join(', ');
+return `${n} lead${n === 1 ? '' : 's'} in a queue but not presenting: ${named}${n > 3 ? ` and ${n - 3} more` : ''}. Their details are under Stuck, in Today.`;
+}
+
+// Pure. Where a stuck lead is and why, in words.
+function stuckLeadWhere(r) {
+const list = r.list === PAGE_PENDING ? 'Pending' : 'SLA';
+if (r.why === 'refused') return `Konnect would not assign it${r.agent ? `: it is in ${r.agent}'s queue` : ''}. It said: "${r.notice}"`;
+const where = `In ${r.agent}'s queue (row ${r.row})`;
+if (r.why === 'unassigned') return `${where}, but unassigned on the ${list} list, so it will not present to them and cannot be assigned.`;
+return `${where}, passed over: rows after it are done, so it has not presented.${r.shownAs ? ` The list shows it with ${r.shownAs}.` : ''}`;
+}
+
+// Pure. How sure the stuck lead is, in words. hhmm: a time as 10:42.
+function stuckLeadState(r, hhmm) {
+if (r.state === 'refused') return `Refused at ${hhmm(r.noticeAt || r.firstSeen)}. Read queues to find whose queue it is in.`;
+if (r.state === 'stuck') return `Stuck: seen at ${hhmm(r.firstSeen)} and still there at ${hhmm(r.lastSeen)}.`;
+return `Seen at ${hhmm(r.firstSeen)}. It may only be an agent opening it: read queues again after ${hhmm(r.firstSeen + STUCK_CONFIRM_MS)} to be sure.`;
+}
+
+// Pure. A stuck lead as lines to paste into a message or the agent desktop.
+function stuckLeadCopyText(r) {
+return [r.name && `Name: ${r.name}`, r.phone && `Number: ${r.phone}`, r.email && `Email: ${r.email}`, r.reg && `Reg: ${r.reg}`, r.source && `Source: ${r.source}`, r.campaign && `Campaign: ${r.campaign}`, stuckLeadWhere(r)].filter(Boolean).join('\n');
 }
 
 function scrapeAgentQueuePositions() {
@@ -847,13 +998,15 @@ const agentName = nameEl ? nameEl.textContent.trim() : '';
 if (!agentName) return;
 
 const rows = [...panelLi.querySelectorAll('ul.list-group > li.queueitem.list-group-item')];
-const queue = rows.map((row, index) => {
+const read = rows.map((row) => {
 const infoSpan = [...row.querySelectorAll('span[title]')].find((el) => (el.getAttribute('title') || '').includes('|'));
 const title = infoSpan ? infoSpan.getAttribute('title') || '' : '';
 const parts = title.split('|').map((s) => s.trim());
-// Only what matching a lead needs is kept: no name.
-return { position: index + 1, email: parts[1] || '', phone: parts[2] || '', done: isQueueRowDone(row) };
+return { name: parts[0] || '', email: parts[1] || '', phone: parts[2] || '', done: isQueueRowDone(row) };
 });
+// The snapshot keeps only what matching a lead needs: no name. The names
+// are for the stuck leads, which keep their own details for the shift.
+const queue = read.map((item, index) => ({ position: index + 1, email: item.email, phone: item.phone, done: item.done }));
 
 agents.push({
 agentName,
@@ -861,10 +1014,126 @@ totalShown: queue.length,
 notDoneCount: queue.filter((item) => !item.done).length,
 stuckRows: stuckQueueRows(queue.map((item) => item.done)),
 doneIds: queue.filter((item) => item.done).map((item) => queueItemId(item.email, item.phone)),
+rows: read,
 queue: queue.map(({ done, ...item }) => item)
 });
 });
 return agents;
+}
+
+// The stuck leads, kept for the shift and shared by every page of this tab.
+function loadStuckLeads() {
+const stored = readStoredJson(STUCK_LEADS_KEY);
+if (stored && Array.isArray(stored.leads) && isStoredTimeFresh(stored.savedAt)) return stored;
+if (stored) removeStoredKey(STUCK_LEADS_KEY);
+return { savedAt: null, leads: [] };
+}
+
+function saveStuckLeads(stored) {
+try {
+if (!stored.leads.length) removeStoredKey(STUCK_LEADS_KEY);
+else localStorage.setItem(STUCK_LEADS_KEY, JSON.stringify(stored));
+} catch (error) {
+console.warn('[SLA Manager] Could not save the stuck leads.');
+}
+}
+
+// The lists this tab has read, for matching queue rows to leads.
+function stuckLists() {
+return [[PAGE_SLA, currentCustomers], [PAGE_PENDING, currentPendingCustomers]].filter(([, leads]) => leads && leads.length).map(([list, leads]) => ({ list, leads }));
+}
+
+function currentStuckLeads() {
+try { return liveStuckLeads(loadStuckLeads(), stuckLists()); } catch (error) { return []; }
+}
+
+// List lead keys not to assign: Konnect refuses them, or an agent has
+// just opened one.
+function stuckLeadKeys() {
+return new Set(currentStuckLeads().filter((r) => r.leadKey && r.why !== 'passed').map((r) => r.leadKey));
+}
+
+// KONNECT'S "ALREADY IN A QUEUE" NOTICE. Konnect says so in a notice in the
+// corner when a lead cannot be assigned because it is in someone's queue.
+// Each such notice is noted with its time, as is each pick in an Assign
+// menu, so the notice can be put with the lead it was about. An assign run
+// puts them together itself (several picks are in flight at once).
+const KONNECT_NOTICE_SELECTOR = '#toast-container > *, .toast, .toast-warning, .toast-error, .growl-item, .ui-notification, .alert-warning, [role="alert"]';
+const KONNECT_NOTICE_WAIT_MS = 8000;
+let konnectNotices = [];
+let assignPicks = [];
+let seenNotices = new WeakSet();
+
+function readKonnectNotices() {
+document.querySelectorAll(KONNECT_NOTICE_SELECTOR).forEach((el) => {
+if (seenNotices.has(el) || el.closest(`#${PANEL_ID}, #_slaLinkToast`) || el.querySelector(KONNECT_NOTICE_SELECTOR) || !el.getClientRects().length) return;
+const text = (el.textContent || '').trim();
+if (!text) return;
+seenNotices.add(el);
+const notice = queueNoticeFrom(text);
+if (!notice) return;
+const noted = { ...notice, at: Date.now(), claimed: false };
+konnectNotices = konnectNotices.filter((n) => noted.at - n.at < 60000).concat([noted]);
+if (!assigning) refusalFromPick(noted);
+});
+}
+
+// The lead a row's Assign menu is for, keyed as the lists key it.
+function leadForAssignCell(cell) {
+const row = cell.closest('tr');
+const cells = row ? row.querySelectorAll('td') : [];
+const text = (i) => (cells[i] && cells[i].textContent ? cells[i].textContent.trim() : '');
+if (detectPageType() === PAGE_PENDING) return cells.length >= 12 ? { list: PAGE_PENDING, key: `${text(PC_COL_CUSTOMER)}||${text(PC_COL_REG)}||${text(PC_COL_CAMPAIGN)}||${text(PC_COL_CALLBACK_TYPE)}||${text(PC_COL_NEXT_ACTION)}` } : null;
+return cells.length >= 9 ? { list: PAGE_SLA, key: `${text(COL_CUSTOMER)}||${text(COL_REGISTRATION)}||${text(COL_SOURCE)}||${text(COL_CAMPAIGN)}` } : null;
+}
+
+function noteAssignPick(event) {
+const item = event.target && event.target.closest ? event.target.closest('.dropdown-menu li') : null;
+const cell = item ? item.closest('td') : null;
+if (!cell || cell.closest(`#${PANEL_ID}`)) return;
+const lead = leadForAssignCell(cell);
+if (!lead) return;
+const now = Date.now();
+assignPicks = assignPicks.filter((p) => now - p.at < KONNECT_NOTICE_WAIT_MS).concat([{ ...lead, at: now }]);
+}
+
+// The notice after a pick by hand: put with that lead when it was the only
+// pick just before it.
+function refusalFromPick(notice) {
+const picks = assignPicks.filter((p) => notice.at >= p.at && notice.at - p.at <= KONNECT_NOTICE_WAIT_MS);
+if (picks.length !== 1) return;
+notice.claimed = true;
+assignPicks = assignPicks.filter((p) => p !== picks[0]);
+const name = recordStuckRefusal(picks[0].list, picks[0].key, notice);
+showToast(`Konnect says ${name || 'that lead'} is already in ${notice.agent ? `${notice.agent}'s` : 'a'} queue. Their details are under Stuck, in Today.`, 10000);
+renderTodaySummaryInPlace();
+}
+
+// The first notice not yet put with a lead that came after a pick at
+// pickedAt, for an assign run.
+function claimQueueNotice(pickedAt) {
+readKonnectNotices();
+const notice = konnectNotices.find((n) => !n.claimed && n.at >= pickedAt && n.at - pickedAt <= KONNECT_NOTICE_WAIT_MS);
+if (notice) notice.claimed = true;
+return notice || null;
+}
+
+// Saves a refusal on the stuck leads. Returns the customer's name.
+function recordStuckRefusal(list, key, notice) {
+const lead = (list === PAGE_PENDING ? currentPendingCustomers : currentCustomers).find((l) => l.key === key) || { key, name: String(key).split('||')[0] };
+saveStuckLeads(addStuckRefusal(loadStuckLeads(), { list, leadKey: key, details: stuckDetails({ list, lead }, {}), notice }, Date.now()));
+return lead.name;
+}
+
+function startNoticeWatch() {
+if (window.__slaNoticeWatch) window.__slaNoticeWatch.stop();
+let timer = null;
+const observer = new MutationObserver(() => {
+if (!timer) timer = setTimeout(() => { timer = null; readKonnectNotices(); }, 80);
+});
+observer.observe(document.body, { childList: true, subtree: true });
+document.addEventListener('click', noteAssignPick, true);
+window.__slaNoticeWatch = { stop() { observer.disconnect(); document.removeEventListener('click', noteAssignPick, true); clearTimeout(timer); } };
 }
 
 // Visits Queue by Agent, saves the snapshot and comes back. Returns true or
@@ -892,8 +1161,10 @@ if (isDebugLogging()) console.info(`[SLA Manager] Queue by Agent scan: ${agents.
 agent: a.agentName, notDone: a.notDoneCount, totalShown: a.totalShown, sample: a.queue.slice(0, 3)
 })));
 recordQueueDone(agents);
-saveAgentQueueSnapshot(agents.map(({ doneIds, ...agent }) => agent));
-lastStuckQueueText = stuckQueueText(agents);
+saveAgentQueueSnapshot(agents.map(({ doneIds, rows, ...agent }) => agent));
+const stuck = mergeStuckLeads(loadStuckLeads(), stuckLeadsFrom(agents, stuckLists()), Date.now());
+saveStuckLeads(stuck);
+lastStuckQueueText = stuckLeadsToast(liveStuckLeads(stuck, stuckLists()));
 return true;
 } finally {
 window.location.hash = originalHash;
@@ -913,6 +1184,8 @@ try {
 try {
 const ok = await refreshAgentQueueSnapshot();
 if (!ok) alert('Could not check agent queues. See the console for details.');
+// Found stuck: the details show straight away.
+if (ok && lastStuckQueueText && !todayOpenKind) todayOpenKind = 'stuck';
 // Wait for Angular to refill the table after navigating back, or the tiles
 // briefly read "0 leads due".
 await waitForLeadsTableReady();
@@ -2856,10 +3129,12 @@ function prioritizeLeads(leads) {
 return [...leads].sort((a, b) => computeSortKey(a) - computeSortKey(b));
 }
 
+// Stuck leads are read afresh each time, as the lead lists are cached.
 function filterAssignableLeads(leads, { tiers, windowMinutes, customerFirstOnly, emailOnly, missedOnly }) {
 const now = Date.now();
+const stuck = stuckLeadKeys();
 return leads.filter((lead) => {
-if (lead.assigned) return false;
+if (lead.assigned || stuck.has(lead.key)) return false;
 if (!tiers.has(lead.tier)) return false;
 if (customerFirstOnly && !lead.isCustomerFirst) return false;
 if (emailOnly && !lead.isEmailOnly) return false;
@@ -3187,10 +3462,14 @@ releaseSlot();
 continue;
 }
 const confirmPromise = waitForAssignConfirmed(lead, locateCellFn);
+const pickedAt = Date.now();
 menuItem.click();
 pending.push(confirmPromise.then((outcome) => {
 const ok = outcome === 'confirmed';
-results[i] = { lead, agent, ok, unconfirmed: outcome === 'gone', reason: ok ? null : (outcome === 'gone' ? 'Not confirmed: the row left the page. Check it in Konnect' : 'Timed out waiting for confirmation') };
+// Konnect's "already in a queue" notice, when one came after this pick.
+const queueNotice = outcome === 'timeout' ? claimQueueNotice(pickedAt) : null;
+results[i] = { lead, agent, ok, unconfirmed: outcome === 'gone', queueNotice, reason: ok ? null : (outcome === 'gone' ? 'Not confirmed: the row left the page. Check it in Konnect'
+: (queueNotice ? `Konnect says it is already in ${queueNotice.agent ? `${queueNotice.agent}'s` : 'a'} queue: see Stuck, in Today` : 'Timed out waiting for confirmation')) };
 settled.push(results[i]);
 reportProgress();
 releaseSlot();
@@ -3223,11 +3502,13 @@ if (!el) return;
 if (!results || results.length === 0) { el.innerHTML = ''; return; }
 const succeeded = results.filter(r => r.ok).length;
 const unconfirmed = results.filter(r => !r.ok && r.unconfirmed).length;
-const failed = results.length - succeeded - unconfirmed;
-const problems = failed + unconfirmed;
+// Refused for being in a queue: not failed, and a retry would be refused too.
+const inQueue = results.filter(r => !r.ok && !r.unconfirmed && r.queueNotice).length;
+const failed = results.length - succeeded - unconfirmed - inQueue;
+const problems = failed + unconfirmed + inQueue;
 const color = problems === 0 ? '#047857' : (succeeded === 0 ? '#b91c1c' : '#b45309');
 const icon = problems === 0 ? '✓' : '⚠';
-const text = `${icon} ${[`${succeeded} assigned`, unconfirmed ? `${unconfirmed} not confirmed` : '', failed ? `${failed} failed` : ''].filter(Boolean).join(', ')}`;
+const text = `${icon} ${[`${succeeded} assigned`, unconfirmed ? `${unconfirmed} not confirmed` : '', inQueue ? `${inQueue} already in a queue (see Stuck)` : '', failed ? `${failed} failed` : ''].filter(Boolean).join(', ')}`;
 const retryLink = failed > 0
 ? ` <span onclick="window._retryFailedAssignments()" style="text-decoration: underline; cursor: pointer;">Retry Failed</span>`
 : '';
@@ -3472,6 +3753,66 @@ return `<div id="_slaTeamToday" class="sla-card">
 ${body}
 </div>`;
 }
+
+// Pure. The Stuck chip in Today, or null when none. Red once one is sure.
+function stuckChip(leads) {
+if (!leads.length) return null;
+const sure = leads.filter((r) => r.state !== 'checking').length;
+return { label: `Stuck ${leads.length}`, tone: sure ? 'bad' : 'warn', detail: sure ? `${sure} lead${sure === 1 ? '' : 's'} Konnect will not present. Open for the details.` : 'Seen once, so it may only be an agent opening it. Open for the details.' };
+}
+
+// Pure. A UK number written the usual way: 07700 900123.
+function spacedNumber(value) {
+const digits = String(value || '').replace(/\D/g, '');
+return digits.length === 11 && digits[0] === '0' ? `${digits.slice(0, 5)} ${digits.slice(5)}` : String(value || '');
+}
+
+function clockTime(ms) {
+return ms ? new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '--:--';
+}
+
+function renderStuckLeads() {
+const leads = currentStuckLeads();
+const copy = (id, what) => `<button type="button" class="sla-sec sla-copy" data-id="${id}" data-copy="${what}" onclick="window._copyStuck(this)">Copy</button>`;
+const rows = leads.map((r) => {
+const id = escapeHtml(r.id);
+const field = (label, value, what) => (value ? `<span data-field="${label.toLowerCase()}">${label} <b>${escapeHtml(value)}</b>${what ? copy(id, what) : ''}</span>` : '');
+const tag = r.state === 'stuck' ? '<span class="sla-tag bad">Stuck</span>' : (r.state === 'refused' ? '<span class="sla-tag bad">Refused</span>' : '<span class="sla-tag warn">Checking</span>');
+return `<div class="sla-bk sla-stk" data-stuck="${id}" data-state="${escapeHtml(r.state)}">
+<span class="sla-nm"><i>${escapeHtml(r.name || 'No name')}</i>${tag}</span>
+<span class="sla-bkbtns">${copy(id, 'all').replace('>Copy<', '>Copy details<')}<button type="button" class="sla-sec" data-id="${id}" data-act="live" onclick="window._openStuckOnLive(this.dataset.id)" title="Asks the Lead Checker to open this customer on Konnect Live">Konnect Live</button></span>
+<span class="sla-bknote${r.state === 'checking' ? '' : ' warn'}">${escapeHtml(stuckLeadWhere(r))}</span>
+<span class="sla-bkmeta sla-stkdet">${field('Number', spacedNumber(r.phone), 'phone')}${field('Email', r.email, 'email')}${field('Reg', r.reg)}${field('Source', r.source)}${field('Campaign', r.campaign)}</span>
+<span class="sla-bkmeta">${escapeHtml(stuckLeadState(r, clockTime))}</span>
+</div>`;
+}).join('');
+return `<div id="_slaStuck" class="sla-card">
+<span class="sla-small">Leads Konnect will not present. The only way in is New Manual Outbound Call on the agent desktop: search by the number (or email), then Select. Found by reading the queues (each agent's last 10 rows) and by Konnect's "already in a queue" notice when assigning.</span>
+<span class="sla-bkbtns"><button type="button" class="sla-sec" data-act="read" onclick="window._checkAgentQueuePositions(this)">Read queues again</button>${leads.length > 1 ? `<button type="button" class="sla-sec sla-copy" data-copy="every" onclick="window._copyStuck(this)">Copy all</button>` : ''}</span>
+${rows || '<span class="sla-small">None now.</span>'}
+</div>`;
+}
+
+window._copyStuck = function(buttonEl) {
+const leads = currentStuckLeads();
+const what = buttonEl.dataset.copy;
+const r = leads.find((x) => x.id === buttonEl.dataset.id);
+const text = what === 'every' ? leads.map(stuckLeadCopyText).join('\n\n') : (!r ? '' : (what === 'phone' ? r.phone : (what === 'email' ? r.email : stuckLeadCopyText(r))));
+if (!text) return;
+const was = buttonEl.textContent;
+const flash = (word) => { buttonEl.textContent = word; setTimeout(() => { buttonEl.textContent = was; }, 1200); };
+navigator.clipboard.writeText(text).then(() => flash('Copied'), () => flash('Could not copy'));
+};
+
+window._openStuckOnLive = function(id) {
+const r = currentStuckLeads().find((x) => x.id === id);
+if (!r) return;
+if (!isLiveLinked()) { showToast('Konnect Live is not open. Press Open Konnect Live first.'); return; }
+const row = { name: tsvClean(stripTitle(r.name || '')), phone: tsvClean(r.phone), email: tsvClean(r.email), source: tsvClean(r.source), campaign: tsvClean(r.campaign), created: '' };
+liveLink.win.postMessage({ type: 'workTools:open', row }, LIVE_ORIGIN);
+try { liveLink.win.focus(); } catch (error) { /* still sent */ }
+showToast(`Asked Konnect Live to open ${row.name || 'the customer'}.`);
+};
 
 // Pure. One quiet line when the agents with the fewest are well behind the
 // rest, or '' when the spread is even enough. names: the agents compared.
@@ -3728,6 +4069,9 @@ ${P} .sla-bkmeta { display: flex; flex-wrap: wrap; gap: 1px 10px; }
 ${P} .sla-bkmeta b.ok { color: var(--sla-ok); }
 ${P} .sla-bknote.warn { color: var(--sla-warn); font-weight: 600; }
 ${P} .sla-bkbtns { display: inline-flex; gap: 6px; }
+${P} .sla-stkdet { gap: 3px 12px; }
+${P} .sla-stkdet b { color: var(--wb-text); font-weight: 600; user-select: all; }
+${P} .sla-stkdet .sla-copy { margin-left: 4px; padding: 0 6px; font-size: 11px; line-height: 18px; }
 ${P} .sla-bkconfirm { grid-column: 1 / 3; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: var(--sla-bad-t); border-radius: 8px; padding: 7px 9px; font-size: 12px; }
 ${P} .sla-bkconfirm > span { flex: 1 1 220px; }
 ${P} .sla-sec.sla-danger { color: var(--wb-danger); border-color: #efb4b4; }
@@ -4059,8 +4403,10 @@ return `<div class="sla-small">${label}</div>`;
 // Not-done counts come from the last Queue by Agent snapshot, matched by
 // name since it has no agent id.
 const queueSnapshot = loadAgentQueueSnapshot();
+const stuckLeads = currentStuckLeads().filter((r) => r.agent);
 return agents.map(a => {
 const queueInfo = queueEntryForAgent(a.name, queueSnapshot.agents);
+const stuckHere = stuckLeads.filter((r) => queueEntryForAgent(a.name, [{ agentName: r.agent }]));
 const queueBadge = queueInfo
 ? `<b title="${queueInfo.notDoneCount} not yet called, out of the last ${queueInfo.totalShown} queued (as of ${escapeHtml(new Date(queueSnapshot.scannedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))})">${queueInfo.notDoneCount}</b>`
 : '';
@@ -4068,7 +4414,7 @@ return `
 <label ${a.status ? `title="${escapeHtml(a.status)}"` : ''}>
 <input type="checkbox" class="assign-agent-checkbox" value="${escapeHtml(a.id)}" data-name="${escapeHtml(a.name)}" ${excludedAgentIds.has(a.id) ? '' : 'checked'} onchange="window._updateAssignPreview()">
 <span class="sla-dot" style="background: ${statusDotColor(a.status)};"></span>
-${escapeHtml(a.name)}${queueBadge}${queueInfo && queueInfo.stuckRows && queueInfo.stuckRows.length ? `<b class="sla-stuck" style="color: #b91c1c;" title="Row ${queueInfo.stuckRows.join(', ')} of their queue is still to do with done leads after it. It has not presented, so ask them to open it.">${queueInfo.stuckRows.length} stuck</b>` : ''}
+${escapeHtml(a.name)}${queueBadge}${stuckHere.length ? `<b class="sla-stuck" style="color: #b91c1c;" title="${escapeHtml(`In their queue but not presenting: ${stuckHere.map((r) => `${r.name || 'a customer'} ${spacedNumber(r.phone)}`.trim()).join(', ')}. The details are under Stuck, in Today.`)}">${stuckHere.length} stuck</b>` : ''}
 </label>`;
 }).join('') + renderStatusesSeen(agents);
 }
@@ -6911,8 +7257,9 @@ return [...leads].sort((a, b) =>
 // A lead with no parseable Next Action Date is excluded, so a wrong date
 // format fails loudly instead of assigning on unknown urgency.
 function filterPendingLeads(leads, { callbackTypes, cutoffDate }) {
+const stuck = stuckLeadKeys();
 return leads.filter((lead) => {
-if (lead.assigned) return false;
+if (lead.assigned || stuck.has(lead.key)) return false;
 if (!callbackTypes.has(lead.callbackType)) return false;
 if (!lead.nextActionDate) return false;
 if (cutoffDate && lead.nextActionDate.getTime() >= cutoffDate.getTime()) return false;
@@ -7327,17 +7674,21 @@ const team = teamOpen || hasTeamData();
 let bookings = null;
 try { bookings = bookingsChip(loadBookingChecks()); } catch (error) { bookings = null; }
 const bookingsOpen = todayOpenKind === 'bookings' && !!bookings;
-if (!chips.length && !team && !bookings) return '<div id="_slaTodaySummary" hidden></div>';
+const stuck = stuckChip(currentStuckLeads());
+const stuckOpen = todayOpenKind === 'stuck';
+if (!chips.length && !team && !bookings && !stuck && !stuckOpen) return '<div id="_slaTodaySummary" hidden></div>';
 const open = chips.find((chip) => chip.kind === todayOpenKind);
 return `<div id="_slaTodaySummary" class="sla-col" style="gap: 5px;">
 <div class="sla-cf"><span class="sla-lbl">Today</span>
 ${chips.map((chip) => `<button type="button" class="sla-chip" data-kind="${chip.kind}" aria-pressed="${open === chip ? 'true' : 'false'}" title="${escapeHtml(chip.detail)}" onclick="window._toggleTodayDetail(this.dataset.kind)">${escapeHtml(chip.label)}</button>`).join('')}
 ${team ? `<button type="button" class="sla-chip" data-kind="team" aria-pressed="${teamOpen ? 'true' : 'false'}" title="Team today: what each agent has been assigned, done and sent back" onclick="window._toggleTodayDetail(this.dataset.kind)">Team</button>` : ''}
 ${bookings ? `<button type="button" class="sla-chip ${bookings.tone}" data-kind="bookings" aria-pressed="${bookingsOpen ? 'true' : 'false'}" title="${escapeHtml(bookings.detail)}" onclick="window._toggleTodayDetail(this.dataset.kind)">${escapeHtml(bookings.label)}</button>` : ''}
+${stuck || stuckOpen ? `<button type="button" class="sla-chip ${stuck ? stuck.tone : ''}" data-kind="stuck" aria-pressed="${stuckOpen ? 'true' : 'false'}" title="${escapeHtml(stuck ? stuck.detail : 'No stuck leads now')}" onclick="window._toggleTodayDetail(this.dataset.kind)">${escapeHtml(stuck ? stuck.label : 'Stuck 0')}</button>` : ''}
 </div>
 <div class="sla-small" role="status" ${open ? '' : 'hidden'}>${open ? escapeHtml(open.detail) : ''}</div>
 ${teamOpen ? renderTeamToday() : ''}
 ${bookingsOpen ? renderBookingsToday() : ''}
+${stuckOpen ? renderStuckLeads() : ''}
 </div>`;
 }
 
@@ -8190,6 +8541,10 @@ if (kept && Array.isArray(kept.bookings)) localStorage.setItem(BOOKING_CHECKS_KE
 removeStoredKey(LEAD_CHECKER_IMPORT_KEY);
 removeStoredKey(AGENT_QUEUE_SNAPSHOT_KEY);
 removeStoredKey(REVIEW_DECISIONS_KEY);
+removeStoredKey(STUCK_LEADS_KEY);
+if (window.__slaNoticeWatch) { window.__slaNoticeWatch.stop(); window.__slaNoticeWatch = null; }
+konnectNotices = [];
+assignPicks = [];
 try {
 const log = JSON.parse(localStorage.getItem(ASSIGN_LOG_KEY) || '[]');
 if (Array.isArray(log)) localStorage.setItem(ASSIGN_LOG_KEY, JSON.stringify(log.map((e) => ({ time: e.time, agent: e.agent, ...(e.tier ? { tier: e.tier } : {}), ...(e.state ? { state: e.state } : {}) }))));
@@ -8218,6 +8573,7 @@ console.info('🔄 SLA Manager stopped - click bookmarklet again to run');
 // its own key when it is too old.
 function purgeExpiredStoredData() {
 loadAgentQueueSnapshot();
+loadStuckLeads();
 loadQueueDone();
 loadNationalResults();
 loadMorningChecksLastRun();
@@ -8509,8 +8865,11 @@ const succeeded = results.filter(r => r.ok).length;
 button.disabled = false;
 button.classList.remove('running');
 button.textContent = 'Assign';
-// A lead that may have gone through is not offered for a retry.
-const failedEntries = results.filter(r => !r.ok && !r.unconfirmed).map(r => ({ lead: r.lead, agent: r.agent }));
+// A lead that may have gone through is not offered for a retry, nor one
+// Konnect refused for being in a queue.
+const refused = results.filter((r) => !r.ok && r.queueNotice);
+refused.forEach((r) => recordStuckRefusal(pageType, r.lead.key, r.queueNotice));
+const failedEntries = results.filter(r => !r.ok && !r.unconfirmed && !r.queueNotice).map(r => ({ lead: r.lead, agent: r.agent }));
 lastFailedAssignmentPlan = failedEntries.length > 0 ? failedEntries : null;
 lastFailedLocateCellFn = failedEntries.length > 0 ? locateCellFn : null;
 lastFailedPageType = failedEntries.length > 0 ? pageType : null;
@@ -8519,7 +8878,8 @@ console.info(`✅ Assigned ${succeeded}/${results.length} leads`);
 
 // The assign click only changes the live table, so patch the cached leads and
 // redraw. The results summary is rendered after, or the redraw would wipe it.
-if (succeeded > 0) {
+// A refusal reads the queues too, to find whose queue each is in.
+if (succeeded > 0 || refused.length > 0) {
 // New assignments change queue positions.
 navigating = true;
 showPageFlashOverlay('Checking agent queues…');
@@ -8558,6 +8918,10 @@ alert('SLA Manager: leads were assigned, but the panel failed to reload.\n\n' + 
 // stayed on screen.
 flushDeferredRedraw();
 renderAssignResultsSummary(results);
+if (refused.length) {
+showToast(`Konnect would not assign ${refused.length} lead${refused.length === 1 ? '' : 's'}: already in a queue. Their details are under Stuck, in Today.`, 10000);
+renderTodaySummaryInPlace();
+}
 // Puts the count back on the Assign button, whichever copy is now mounted.
 if (window._updateAssignPreview) window._updateAssignPreview();
 return results;
@@ -9522,7 +9886,64 @@ check('a Pending card takes the SLA time seen for its lead, and none when the SL
 check('remembered SLA times are kept by fingerprint and dropped after a shift', [Object.keys(seenTimes).length, 'old' in seenTimes, Object.keys(seenTimes).some((k) => /jo|example/i.test(k))], [3, false, false]);
 check('a Pending lead carries its callback type, so only new ones are watched', [watchLead(pendingRow('Jo Example', new Date(now + 60000), { callbackType: 'New' }), PAGE_PENDING).type, watchLead(pendingRow('Jo Example', new Date(now + 60000), { callbackType: 'Auto Rescheduled' }), PAGE_PENDING).type, watchLead(slaRow('Jo Example', 3), PAGE_SLA).type], ['New', 'Auto Rescheduled', '']);
 check('a lead still to do between done leads is stuck', [stuckQueueRows([true, false, true, true]), stuckQueueRows([false, false, true, true]), stuckQueueRows([true, true, false]), stuckQueueRows([false, true, false, false, true, false])], [[2], [], [], [3, 4]]);
-check('the stuck notice names the agent and the row', [stuckQueueText([{ agentName: 'Agent Alpha', stuckRows: [2] }, { agentName: 'Agent Bravo', stuckRows: [] }]), stuckQueueText([])], ['Agent Alpha has 1 lead stuck in the queue (row 2). It has not presented, so ask them to open it.', '']);
+{
+// Stuck leads: queue rows matched to list leads by number or email.
+const slaLeads = [
+{ key: 'Jo Example||AB12CDE||Web||Camp A', name: 'Jo Example', registration: 'AB12CDE', source: 'Web', campaign: 'Camp A', phone: '07700 900123', email: 'jo@example.com', assigned: false, agentName: '' },
+{ key: 'Kim Sample||CD34EFG||Web||Camp B', name: 'Kim Sample', registration: 'CD34EFG', source: 'Web', campaign: 'Camp B', phone: '07700900124', email: 'kim@example.com', assigned: true, agentName: 'Agent Alpha' },
+{ key: 'Lee Sample||EF56GHI||Web||Camp C', name: 'Lee Sample', registration: 'EF56GHI', source: 'Web', campaign: 'Camp C', phone: '', email: 'lee@example.com', assigned: true, agentName: 'Agent Bravo' }
+];
+const pendingLeads = [{ key: 'Pat Example||GH78IJK||Camp D||New||01/01/2027 10:00', name: 'Pat Example', reg: 'GH78IJK', campaign: 'Camp D', callbackType: 'New', mobile: '', landline: '+44 7700 900125', email: '', assigned: false }];
+const lists = [{ list: PAGE_SLA, leads: slaLeads }, { list: PAGE_PENDING, leads: pendingLeads }];
+const agents = [
+{ agentName: 'Agent Alpha P', rows: [
+{ name: 'Kim Sample', email: 'kim@example.com', phone: '07700900124', done: false },
+{ name: 'Jo Example', email: '', phone: '447700900123', done: false }] },
+{ agentName: 'Agent Bravo', rows: [
+{ name: 'Old Done', email: 'done1@example.com', phone: '', done: true },
+{ name: 'Lee Sample', email: 'LEE@example.com', phone: '', done: false },
+{ name: 'Not Listed', email: 'gone@example.com', phone: '07700900199', done: false },
+{ name: 'Old Done', email: 'done2@example.com', phone: '', done: true },
+{ name: 'Pat Example', email: '', phone: '07700900125', done: false }] }
+];
+const found = stuckLeadsFrom(agents, lists);
+check('stuck: an unassigned lead in a queue, by the last 10 digits of its number; an assigned one is not', found.filter((r) => r.agent === 'Agent Alpha P').map((r) => [r.name, r.row, r.why, r.list, r.reg, r.phone, r.email]), [['Jo Example', 2, 'unassigned', PAGE_SLA, 'AB12CDE', '07700900123', 'jo@example.com']]);
+check('stuck: rows passed over keep their details, from the list or else the queue; a Pending lead is matched by its landline', found.filter((r) => r.agent === 'Agent Bravo').map((r) => [r.name, r.row, r.why, r.list, r.shownAs, r.phone]), [['Lee Sample', 2, 'passed', PAGE_SLA, '', ''], ['Not Listed', 3, 'passed', '', '', '07700900199'], ['Pat Example', 5, 'unassigned', PAGE_PENDING, '', '+447700900125']]);
+check('stuck: a lead on a list is known by its list and key, one only in a queue by a fingerprint', [found[0].id, /^q\|[a-z0-9]+$/.test(found.find((r) => r.name === 'Not Listed').id), found.find((r) => r.name === 'Not Listed').id.includes('gone')], [`${PAGE_SLA}|Jo Example||AB12CDE||Web||Camp A`, true, false]);
+const elsewhere = stuckLeadsFrom([{ agentName: 'Agent Charlie', rows: [{ email: 'x@example.com', done: true }, { name: 'Kim Sample', email: 'kim@example.com', phone: '', done: false }, { email: 'y@example.com', done: true }] }], lists);
+check('stuck: passed over while the list shows someone else says so', [elsewhere[0].shownAs, stuckLeadWhere(elsewhere[0])], ['Agent Alpha', "In Agent Charlie's queue (row 2), passed over: rows after it are done, so it has not presented. The list shows it with Agent Alpha."]);
+
+// Seen twice, two minutes apart, before it is called stuck.
+const t0 = Date.UTC(2027, 0, 4, 10, 0);
+const first = mergeStuckLeads(null, found, t0);
+const soon = mergeStuckLeads(first, found, t0 + 60000);
+const later = mergeStuckLeads(soon, found.slice(1), t0 + STUCK_CONFIRM_MS);
+check('stuck: checking when first seen and a minute later, stuck once still there two minutes on', [first.leads.map((r) => r.state).join(), soon.leads.map((r) => r.state).join(), later.leads.map((r) => r.state).join(), later.leads.some((r) => r.name === 'Jo Example')], ['checking,checking,checking,checking', 'checking,checking,checking,checking', 'stuck,stuck,stuck', false]);
+
+// Konnect's notice.
+check('stuck: Konnect\'s queue notice, with the agent it names', [queueNoticeFrom("This lead is already in Agent Alpha P's queue"), queueNoticeFrom('Customer already in queue for Agent Bravo.'), queueNoticeFrom('Lead is already in the queue'), queueNoticeFrom('Saved'), queueNoticeFrom('  Already in   a queue ')],
+[{ text: "This lead is already in Agent Alpha P's queue", agent: 'Agent Alpha P' }, { text: 'Customer already in queue for Agent Bravo.', agent: 'Agent Bravo' }, { text: 'Lead is already in the queue', agent: '' }, null, { text: 'Already in a queue', agent: '' }]);
+const notice = queueNoticeFrom("This lead is already in Agent Alpha P's queue");
+const refusedStore = addStuckRefusal(later, { list: PAGE_SLA, leadKey: slaLeads[0].key, details: stuckDetails({ list: PAGE_SLA, lead: slaLeads[0] }, {}), notice }, t0 + 200000);
+const refused = refusedStore.leads.find((r) => r.name === 'Jo Example');
+check('stuck: a refusal keeps the lead\'s details and the notice', [refused.why, refused.state, refused.agent, refused.notice, refused.phone, refused.reg, stuckLeadState(refused, clockTime) === `Refused at ${clockTime(t0 + 200000)}. Read queues to find whose queue it is in.`], ['refused', 'refused', 'Agent Alpha P', "This lead is already in Agent Alpha P's queue", '07700900123', 'AB12CDE', true]);
+const reread = mergeStuckLeads(refusedStore, found.slice(1), t0 + 300000);
+check('stuck: a refused lead the queues no longer show is kept, as the page shows only the last 10 rows', reread.leads.filter((r) => r.why === 'refused').map((r) => r.name), ['Jo Example']);
+const refoundStore = mergeStuckLeads(refusedStore, found, t0 + 300000);
+const refound = refoundStore.leads.find((r) => r.name === 'Jo Example');
+check('stuck: a refused lead found in a queue starts checking, keeping the notice', [refound.why, refound.state, refound.notice.length > 0, refoundStore.leads.filter((r) => r.name === 'Jo Example').length], ['unassigned', 'checking', true, 1]);
+
+// What is still shown.
+const nowAssigned = [{ list: PAGE_SLA, leads: slaLeads.map((l) => (l.name === 'Jo Example' ? { ...l, assigned: true, agentName: 'Agent Alpha' } : l)) }];
+check('stuck: one the list now shows assigned is sorted; a refused one gone from its list goes; a list not read keeps its own', [liveStuckLeads(refusedStore, nowAssigned).some((r) => r.name === 'Jo Example'), liveStuckLeads(refusedStore, [{ list: PAGE_SLA, leads: slaLeads.slice(1) }]).some((r) => r.name === 'Jo Example'), liveStuckLeads(refusedStore, [{ list: PAGE_SLA, leads: slaLeads.slice(1) }]).some((r) => r.name === 'Pat Example'), liveStuckLeads(refusedStore, lists).length], [false, false, true, 4]);
+
+// Words.
+check('stuck: the toast names who and where, and is quiet with none', [stuckLeadsToast(later.leads), stuckLeadsToast(refusedStore.leads.filter((r) => r.why === 'refused')), stuckLeadsToast([1, 2, 3, 4].map((n) => ({ name: `C${n}`, agent: 'A', why: 'passed' })))],
+['3 leads in a queue but not presenting: Lee Sample (Agent Bravo), Not Listed (Agent Bravo), Pat Example (Agent Bravo). Their details are under Stuck, in Today.', '', '4 leads in a queue but not presenting: C1 (A), C2 (A), C3 (A) and 1 more. Their details are under Stuck, in Today.']);
+check('stuck: where an unassigned one is, and its details to paste', [stuckLeadWhere(found[0]), stuckLeadCopyText(found[0])], ["In Agent Alpha P's queue (row 2), but unassigned on the SLA list, so it will not present to them and cannot be assigned.", "Name: Jo Example\nNumber: 07700900123\nEmail: jo@example.com\nReg: AB12CDE\nSource: Web\nCampaign: Camp A\nIn Agent Alpha P's queue (row 2), but unassigned on the SLA list, so it will not present to them and cannot be assigned."]);
+check('stuck: the chip is amber while only checking, red once sure', [stuckChip([]), stuckChip(first.leads).tone, stuckChip(later.leads).tone, stuckChip(later.leads).label], [null, 'warn', 'bad', 'Stuck 3']);
+check('stuck: numbers written the usual way', [spacedNumber('07700900123'), spacedNumber('+447700900125'), spacedNumber('')], ['07700 900123', '+447700900125', '']);
+}
 const readAt = new Date(2026, 10, 13, 12, 14).getTime();
 check('when each list was read', [watchReadText({ sla: { at: readAt }, pending: { at: readAt + 60000 } }, readAt + 120000), watchReadText({ sla: { at: readAt }, pending: null }, readAt + 9 * 60000), watchReadText({ sla: null, pending: { at: readAt } }, readAt + 125 * 60000)], ['SLA 12:14, Pending 12:15', 'SLA 12:14 (9 min old), Pending not read yet', 'SLA not read yet, Pending 12:14 (2 h old)']);
 const leads = [
@@ -9863,6 +10284,7 @@ pendingPageType = pageType;
 purgeExpiredStoredData();
 ensureWheelStyles();
 createBadge();
+if (typeof MutationObserver === 'function' && document.body) startNoticeWatch();
 // One listener per page, calling the newest copy.
 window.__slaNoteUnload = noteUnload;
 if (!window.__slaUnloadListening && typeof window.addEventListener === 'function') {
