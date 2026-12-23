@@ -1597,6 +1597,79 @@ async function inboundMobile() {
   await page.context().close();
 }
 
+// The re-add on a form like Konnect's for a new customer: the Dealer box
+// fills in late and starts blank, and Save stays greyed out until every box
+// it needs is filled.
+async function inboundMobileSave() {
+  console.log('\ninbound mobile: the customer form saves, or says why not');
+  const setup = `(() => {
+    window.mockCustomer = { ID: 601, FullName: 'Jo Example', Mobile1: '07700900123' };
+    window.mockLead = { ID: 9301 };
+    window.needPostcode = false;
+    window.saveDelay = 6000;
+    window.mobileLog = [];
+    window.angular = { element: (node) => ({
+      scope: () => {
+        const call = { Call: { Customer: window.mockCustomer } };
+        return node && node.closest && node.closest('#paneA') ? { $parent: call, theActivity: window.mockLead } : call;
+      },
+      controller: () => null
+    }) };
+    const wrap = document.createElement('div');
+    wrap.innerHTML = '<a ng-click="showCustomerModal($event)" id="editCust">Edit Customer Details...</a>' +
+      '<div class="modal" id="custModal" style="display:none"><input ng-model="customer.FullName" value="Jo Example"><input ng-model="customer.Mobile1">' +
+      '<div class="form-group"><label for="pc">Postcode *</label><input id="pc" ng-model="customer.PostCode"></div>' +
+      '<select ng-model="selected.dealer"><option>(Select a Dealer)</option></select>' +
+      '<button ng-click="ok()" id="custSave" disabled>Save</button><button ng-click="cancel()" id="custCancel">Cancel</button></div>';
+    document.body.appendChild(wrap);
+    const modal = wrap.querySelector('#custModal');
+    const box = wrap.querySelector('[ng-model="customer.Mobile1"]');
+    const dealer = wrap.querySelector('[ng-model="selected.dealer"]');
+    const postcode = wrap.querySelector('#pc');
+    const save = wrap.querySelector('#custSave');
+    // As Konnect does: Save is greyed out while a box it needs is empty.
+    const validate = () => {
+      const noPostcode = window.needPostcode && !postcode.value;
+      postcode.classList.toggle('ng-invalid', noPostcode);
+      dealer.classList.toggle('ng-invalid', dealer.selectedIndex <= 0);
+      save.disabled = dealer.selectedIndex <= 0 || noPostcode;
+    };
+    setInterval(validate, 100);
+    wrap.querySelector('#editCust').addEventListener('click', () => {
+      box.value = window.mockCustomer.Mobile1 || '';
+      dealer.innerHTML = '<option>(Select a Dealer)</option>';
+      setTimeout(() => dealer.insertAdjacentHTML('beforeend', '<option>Stellantis &amp;You Crawley</option><option>Stellantis &amp;You Preston</option>'), 700);
+      modal.style.display = 'block';
+      window.mobileLog.push('opened');
+    });
+    // saveDelay: Konnect taking its time to save on a slow day.
+    save.addEventListener('click', () => setTimeout(() => { modal.style.display = 'none'; window.mobileLog.push('saved ' + box.value + ' at ' + dealer.selectedOptions[0].textContent); window.mockCustomer.Mobile1 = box.value; }, window.saveDelay || 0));
+    wrap.querySelector('#custCancel').addEventListener('click', () => { modal.style.display = 'none'; window.mobileLog.push('cancelled'); });
+  })()`;
+  const until = async (page, test, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (await page.evaluate(test)) return true; await sleep(150); } return false; };
+  const page = await fresh({ owner: true, before: setup });
+  await page.evaluate(() => { const h = KonnectNotes.inboundHeld; h.pending = true; h.customer.mobile = '07700 900123'; h.customer.dealer = 'Stellantis &You Preston'; });
+  await until(page, () => KonnectNotes.inboundHeld.mobile && KonnectNotes.inboundHeld.mobileChecked, 8000);
+  await page.evaluate(() => { window.mockCustomer.Mobile1 = ''; });
+  await until(page, () => window.mobileLog.some((l) => /^saved/.test(l)), 20000);
+  let log = await page.evaluate(() => window.mobileLog.slice());
+  const said = await page.evaluate(() => Array.from(document.querySelectorAll('.kn-toast')).map((t) => t.textContent).join(' | '));
+  check('mobile: with the Dealer box blank and Save greyed out, the booking\'s dealer goes in, and a slow save is waited for', log.join() === 'opened,saved 07700900123 at Stellantis &You Preston' && /added back and saved/.test(said) && !/did not save/.test(said), [log, said]);
+  await page.evaluate(() => { window.saveDelay = 0; });
+
+  // Konnect wants another box filled: it says which, and keeps the number to hand.
+  await page.evaluate(() => { window.needPostcode = true; KonnectNotes.inboundHeld.mobileTries = 0; window.mockCustomer.Mobile1 = ''; });
+  await until(page, () => /did not save/.test(Array.from(document.querySelectorAll('.kn-toast')).map((t) => t.textContent).join(' ')), 25000);
+  const toast = await page.evaluate(() => Array.from(document.querySelectorAll('.kn-toast')).map((t) => t.textContent).join(' | '));
+  check('mobile: when Save stays greyed out it names the box Konnect still wants, with the number to copy', /07700 900123 was dropped by Konnect\. It is in the form, which did not save \(Save stayed greyed out: Konnect still wants Postcode\): check it and press Save\./.test(toast) && /Copy number/.test(toast), toast);
+  const form = await page.evaluate(() => ({ open: document.querySelector('#custModal').style.display === 'block', mobile: document.querySelector('[ng-model="customer.Mobile1"]').value }));
+  check('mobile: the form is left open with the number in it, and it is still held', form.open && form.mobile === '07700900123' && await page.evaluate(() => KonnectNotes.inboundHeld.mobile === '07700900123'), form);
+  const lines = await page.evaluate(() => KonnectNotes.activityLines());
+  check('mobile: the reason is in the activity log, the number is not', lines.some((l) => /Konnect still wants Postcode/.test(l)) && !lines.some((l) => /900123/.test(l)), lines);
+  check('no page errors on the customer form', page.errors.length === 0, page.errors);
+  await page.context().close();
+}
+
 async function pxOnAnotherLead() {
   console.log('\nPart exchange on another lead');
   const pxLead = (extra = {}) => ({ id: 77000001, campaign: 'Leapmotor - P/X Valuation - New', request: 'PX Valuation - New', created: '2026-11-12T21:30:00',
@@ -1902,6 +1975,7 @@ try {
   await otherStaff();
   await ownerHelpers();
   await inboundMobile();
+  await inboundMobileSave();
   await pxOnAnotherLead();
   await emailOnlyOutcome();
 } catch (e) {

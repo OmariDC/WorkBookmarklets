@@ -4931,10 +4931,15 @@
       }
       if (customerDealerIs(modal, dealer)) filled.push('Dealer');
     }
-    const brandSelect = await waitFor(() => {
+    // The Brand list can fill in late; a form with no Brand box at all is
+    // not waited on for long.
+    const started = Date.now();
+    const found = await waitFor(() => {
       const select = modal.querySelector('select[ng-model="customer.VehicleBadgeID"]');
-      return select && select.options.length > 1 ? select : null;
-    }, 3000);
+      if (select && select.options.length > 1) return select;
+      return !select && Date.now() - started > 1500 ? 'none' : null;
+    }, 6000);
+    const brandSelect = found instanceof HTMLSelectElement ? found : null;
     const pick = brandSelect ? brandFor(brandSelect, brand) : '';
     if (brandSelect && pick && setLeadControl(brandSelect, pick)) filled.push(`Brand (${pick})`);
     else if (brandSelect && pick && selectedText(brandSelect) === pick) filled.push(`Brand (${pick})`);
@@ -5163,7 +5168,7 @@
     const saved = await saveCustomerModal(modal);
     showToast(saved
       ? `New customer saved (${filled.join(', ') || 'no changes'})`
-      : `Filled ${filled.join(', ') || 'nothing new'} but it did not save. Check the form and press Save.`);
+      : `Filled ${filled.join(', ') || 'nothing new'} but it did not save${saveProblem()}. Check the form and press Save.`);
     return saved;
   }
 
@@ -5506,6 +5511,7 @@
       return '';
     }
     const filled = [];
+    customerSaveProblem = '';
     const mobileBox = modal.querySelector('input[ng-model^="customer.Mobile"]');
     if (auto) {
       // The form's own Mobile boxes settle it: any number there is left alone.
@@ -5518,8 +5524,12 @@
       }
     }
     if (mobileBox && setLeadControl(mobileBox, mobile)) filled.push('Mobile 1');
+    // The Dealer box can fill in a moment after the form opens. Still blank
+    // after that, it takes the booking's dealer, else the lead's, as Save
+    // stays greyed out without one.
     const dealerSelect = modal.querySelector('select[ng-model="selected.dealer"]');
-    const dealer = dealerSelect && !selectedText(dealerSelect) ? inbound.dealer : '';
+    if (dealerSelect && !selectedText(dealerSelect)) await waitFor(() => selectedText(dealerSelect) || null, 2000);
+    const dealer = dealerSelect && !selectedText(dealerSelect) ? (inbound.dealer || leadDealer()) : '';
     filled.push(...await setDealerAndBrand(modal, dealer, inbound.brand));
     const saved = await saveCustomerModal(modal);
     if (saved) {
@@ -5532,23 +5542,61 @@
       if (state.open && state.view === 'booking') renderPalette();
       return 'added';
     }
-    if (auto) mobileToast('was dropped by Konnect. It is in the form, which did not save: check it and press Save.');
-    else showToast('Filled the form but it did not save. Check it and press Save.');
+    if (auto) mobileToast(`was dropped by Konnect. It is in the form, which did not save${saveProblem()}: check it and press Save.`);
+    else showToast(`Filled the form but it did not save${saveProblem()}. Check it and press Save.`);
     return '';
   }
 
+  /* Why the last customer form did not save, for the agent: the boxes
+     Konnect still wants, by their labels, or what it said. */
+  let customerSaveProblem = '';
+  const saveProblem = () => (customerSaveProblem ? ` (${customerSaveProblem})` : '');
+
+  /* The labels of the boxes Konnect marks as not filled in, never what is
+     in them. */
+  function missingCustomerFields(modal) {
+    const names = [];
+    modal.querySelectorAll('input.ng-invalid, select.ng-invalid, textarea.ng-invalid').forEach((box) => {
+      if (!isVisible(box)) return;
+      const label = (box.id && Array.from(modal.querySelectorAll('label')).find((l) => l.htmlFor === box.id)) ||
+        box.closest('.form-group, .col, [class*="col-"]')?.querySelector('label');
+      const name = normaliseText(label?.textContent || box.getAttribute('placeholder') || String(box.getAttribute('ng-model') || '').split('.').pop())
+        .replace(/[:*\s]+$/, '');
+      if (name && !names.includes(name)) names.push(name);
+    });
+    return names;
+  }
+
   /* Presses Save on the customer form once Konnect allows it, and reports
-     whether the form closed. */
+     whether the form closed. Its lists can fill in a few seconds late, and
+     saving can take a while, so both are waited for. */
   async function saveCustomerModal(modal) {
+    customerSaveProblem = '';
     const save = Array.from(modal.querySelectorAll('button[ng-click="ok()"]')).find(isVisible) ||
       Array.from(modal.querySelectorAll('button')).find((node) => isVisible(node) && normaliseText(node.textContent).toLowerCase() === 'save');
-    if (!save) return false;
+    if (!save) { customerSaveProblem = 'no Save button found'; return false; }
     await new Promise((resolve) => setTimeout(resolve, 300));
-    const ready = await waitFor(() => !save.disabled && !save.classList.contains('disabled'), 2500);
-    if (!ready) return false;
+    const ready = await waitFor(() => !save.disabled && !save.classList.contains('disabled'), 6000);
+    if (!ready) {
+      const missing = missingCustomerFields(modal);
+      customerSaveProblem = `Save stayed greyed out${missing.length ? `: Konnect still wants ${missing.join(', ')}` : ''}`;
+      return false;
+    }
+    const noticesBefore = konnectNotices();
     save.click();
-    const closed = await waitFor(() => !modal.isConnected || !isVisible(modal), 4000);
+    const closed = await waitFor(() => !modal.isConnected || !isVisible(modal), 10000);
+    if (!closed) {
+      const said = konnectNotices().find((text) => !noticesBefore.includes(text)) ||
+        Array.from(modal.querySelectorAll('.alert-danger, .text-danger, .help-block, .error')).filter(isVisible).map((n) => normaliseText(n.textContent)).find(Boolean) || '';
+      customerSaveProblem = said ? `Konnect said "${said.slice(0, 120)}"` : 'the form did not close after Save';
+    }
     return Boolean(closed);
+  }
+
+  /* What Konnect's own notices in the corner say now. */
+  function konnectNotices() {
+    return Array.from(document.querySelectorAll('#toast-container > *, .toast')).filter((t) => isVisible(t) && !t.classList.contains('kn-toast'))
+      .map((t) => normaliseText(t.textContent)).filter(Boolean);
   }
 
   /* keepStored: on a restart, where the session copy is what carries the
