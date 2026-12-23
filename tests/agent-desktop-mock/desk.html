@@ -102,7 +102,7 @@ window.mock = {
   customers = data.customers.map((c) => ({ ...c, leads: c.leads.map((l) => ({ ...l, activity: {
    ID: l.ID, CampaignName: l.CampaignName, OutcomeFullHierarchy: l.OutcomeFullHierarchy || 'None',
    SalesLeadJsonData: l.json || '', CreatedDate: l.created || '',
-   SalesLead: { SourceName: l.SourceName, EmailAddress: c.email, CustomerName: c.name, LeadDetails: { Notes: l.notes || '', InitialNotes: l.initial || '' }, PostClosureNotes: l.pcNotes || '' }
+   SalesLead: { SourceName: l.SourceName, EmailAddress: c.email, CustomerName: c.name, ...(l.mobile ? { MobileNumber: l.mobile } : {}), LeadDetails: { Notes: l.notes || '', InitialNotes: l.initial || '' }, PostClosureNotes: l.pcNotes || '' }
   } })) }));
   queue = (data.queue || []).slice();
   setStatus(data.status || 'Shift Start');

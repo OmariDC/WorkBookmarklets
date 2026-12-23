@@ -3584,6 +3584,37 @@ return { name: r.lead.name, email, phone, campaign: r.lead.campaign || '', agent
 }).filter((e) => e.email && !e.phone).map(({ phone, ...e }) => e);
 }
 
+// Pure. The Email Only leads the lists show as assigned (an email, no
+// number, the details really read), so one assigned by hand on Konnect
+// Manager is known to Lead Re setup too. known: agent names already used,
+// so one agent is not recorded under two spellings ("Adam Ali P").
+function emailOnlyFromLists(customers, known) {
+const names = (known || []).filter(Boolean).map((n) => ({ agentName: n }));
+return (customers || []).filter((c) => c && c.assigned && c.agentName && c.detailsRead === true && String(c.email || '').trim() && !String(c.phone || c.mobile || c.landline || '').trim())
+.map((c) => ({ name: c.name || '', email: String(c.email).trim(), campaign: c.campaign || '', agent: (queueEntryForAgent(c.agentName, names) || { agentName: c.agentName }).agentName }));
+}
+
+// Adds the lists' Email Only leads to the record; ones already in it keep
+// their entry.
+function recordEmailOnlyFromLists(customers) {
+try {
+const today = new Date().toDateString();
+const stored = JSON.parse(localStorage.getItem(EMAIL_ONLY_ASSIGNED_KEY) || 'null');
+const kept = stored && new Date(stored.savedAt).toDateString() === today && Array.isArray(stored.leads) ? stored.leads : [];
+const log = todaysAssignmentLog();
+const shownAs = new Map(log.filter((e) => e.shown).map((e) => [normalizeAgentName(e.shown), e.agent]));
+const known = Array.from(new Set(kept.map((e) => e.agent).concat(log.map((e) => e.agent))));
+const have = new Set(kept.map((e) => String(e.email || '').toLowerCase()));
+const fresh = emailOnlyFromLists(customers, known).map((e) => ({ ...e, agent: shownAs.get(normalizeAgentName(e.agent)) || e.agent }))
+.filter((e) => !have.has(e.email.toLowerCase()) && have.add(e.email.toLowerCase()));
+if (!fresh.length) return;
+const now = new Date().toISOString();
+localStorage.setItem(EMAIL_ONLY_ASSIGNED_KEY, JSON.stringify({ savedAt: now, leads: kept.concat(fresh.map((e) => ({ ...e, seenAt: now }))) }));
+} catch (error) {
+console.warn('[SLA Manager] Could not save the Email Only leads seen on the list.');
+}
+}
+
 // TEMPORARY: the MB Mail leads each list shows, with the lead's number,
 // email and whoever is assigned it, so Lead Re setup's Close all can close
 // them without anyone being assigned them. Kept per list, as each is read
@@ -3600,6 +3631,7 @@ key: c.key || '', name: c.name || '', phone: String(c.phone || c.mobile || c.lan
 }
 
 function publishAssignedLeads(pageType, customers) {
+recordEmailOnlyFromLists(customers);
 try {
 const stored = JSON.parse(localStorage.getItem(ASSIGNED_LEADS_KEY) || 'null');
 const byPage = stored && isStoredTimeFresh(stored.savedAt) && stored.byPage ? stored.byPage : {};
@@ -6393,6 +6425,14 @@ const eoAssigned = emailOnlyAssignmentsFrom([
 if (JSON.stringify(eoAssigned.map((e) => e.email)) !== JSON.stringify(['dan@example.com', 'eve@example.com'])) failures.push(`Expected only assigned Email Only leads to be recorded, got ${JSON.stringify(eoAssigned)}`);
 const eoUnread = emailOnlyAssignmentsFrom([{ ok: true, lead: { key: 'k5', name: 'Hal Hughes', campaign: 'X' }, agent: { name: 'Agent A' } }], new Map([['k5', { email: 'hal@example.com', phone: '', detailsRead: false }]]));
 if (eoUnread.length !== 0) failures.push('Expected a lead whose details could not be read never to be recorded as Email Only');
+const eoListed = emailOnlyFromLists([
+{ name: 'Ivy Ince', email: 'ivy@example.com', phone: '', detailsRead: true, assigned: true, agentName: 'Agent One P', campaign: 'X' },
+{ name: 'Jon Jay', email: 'jon@example.com', phone: '07700 900162', detailsRead: true, assigned: true, agentName: 'Agent One' },
+{ name: 'Kim Key', email: 'kim@example.com', phone: '', detailsRead: false, assigned: true, agentName: 'Agent One' },
+{ name: 'Lou Lee', email: 'lou@example.com', phone: '', detailsRead: true, assigned: false, agentName: null },
+{ name: 'Max Moe', email: 'max@example.com', phone: '', detailsRead: true, assigned: true, agentName: 'Agent Two' }
+], ['Agent One']);
+if (JSON.stringify(eoListed) !== JSON.stringify([{ name: 'Ivy Ince', email: 'ivy@example.com', campaign: 'X', agent: 'Agent One' }, { name: 'Max Moe', email: 'max@example.com', campaign: '', agent: 'Agent Two' }])) failures.push('Expected the lists\' assigned Email Only leads to be recorded under the agent name already in use: ' + JSON.stringify(eoListed));
 const sharedAssigned = assignedLeadsFrom([{ key: 'k6', name: 'Ann Able', mobile: '07700 900161', email: 'ann@example.com', campaign: 'X', source: 'MB Mail', assigned: true, agentName: 'Agent A' }, { key: 'k7', name: 'Bo Baker', source: 'Website', assigned: false, agentName: null }, { key: 'k8', name: 'Cy Cole', landline: '01632 960001', source: 'MB Mail', assigned: false, agentName: null }]);
 if (JSON.stringify(sharedAssigned) !== JSON.stringify([{ key: 'k6', name: 'Ann Able', phone: '07700900161', email: 'ann@example.com', campaign: 'X', source: 'MB Mail', agent: 'Agent A' }, { key: 'k8', name: 'Cy Cole', phone: '01632960001', email: '', campaign: '', source: 'MB Mail', agent: '' }])) failures.push('Expected only MB Mail leads to be shared for Close all, with their number, email and any agent');
 const sharedPending = assignedLeadsFrom([{ key: 'p1', name: 'Di Dale', mobile: '07700 900162', callbackType: 'New' }, { key: 'p2', name: 'Ed Ely', mobile: '07700 900163', callbackType: 'New' }], (c) => (c.key === 'p1' ? 'MB Mail' : 'Website'));

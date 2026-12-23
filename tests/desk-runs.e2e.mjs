@@ -250,7 +250,7 @@ async function emailOnly() {
     customers: [
       { id: 'dan', name: 'Dan Davis', email: 'dan.davis@example.com', call: call('Dan', 'Davis', 'dan.davis@example.com'),
         leads: [{ ID: 'dan-1', CampaignName: 'Vauxhall - Enquiry - New', OutcomeFullHierarchy: 'Sales -> Max Attempts Reached - Sent to Dealer', SourceName: 'AA Cars', notes: 'Older lead notes.' }, eoLead('dan')] },
-      { id: 'uma', name: 'Uma Unassigned', email: 'uma.unassigned@example.com', call: call('Uma', 'Unassigned', 'uma.unassigned@example.com'), leads: [eoLead('uma')] },
+      { id: 'uma', name: 'Uma Unassigned', email: 'uma.unassigned@example.com', call: call('Uma', 'Unassigned', 'uma.unassigned@example.com'), leads: [{ ...eoLead('uma'), mobile: '07700 900155' }] },
       { id: 'eve', name: 'Eve Evans', email: 'eve.evans@example.com', call: call('Eve', 'Evans', 'eve.evans@example.com'), leads: [eoLead('eve')] }
     ]
   }, {
@@ -277,7 +277,7 @@ async function emailOnly() {
   await page.click('#_leadResetPanel [data-action=startEo]');
 
   const atUma = await settle(page);
-  check('pauses when a lead that is not assigned presents', /not one of the Email Only leads you assigned/.test(atUma.paused || ''), atUma.paused || atUma.log);
+  check('pauses when a lead that is not assigned, and has a number, presents, and says why', /not one of the Email Only leads you assigned\. Its lead has a number on it, so it is not an Email Only lead\./.test(atUma.paused || ''), atUma.paused || atUma.log);
   check('log says it was rejected and left to the agent', atUma.log.some((l) => /not one of your Email Only leads presented \(read as Uma Unassigned, \d+ emails? on the page\); rejected so it does not dial, and left to you/.test(l)), atUma.log);
   const ev1 = atUma.events;
   check('status set to Available first', ev1[0] === 'status:Available', ev1);
@@ -1349,8 +1349,54 @@ async function emailOnlyByName() {
   await page.click('#_leadResetPanel [data-action=startEo]');
   const at = await settle(page);
   check('the lead is worked, not left as "not one of"', !/not one of/.test(at.paused || '') && at.events.includes('reject:dan'), at.paused || at.log);
-  check('it stops at the EO note, which has the lead\'s own email', /EO note in Call Notes has dan\.davis@example\.com, but the assigned lead's email is dan\.old@example\.com/.test(at.paused || ''), at.paused);
-  await press(page, 'stop');
+  const dan = (at.snapshots.find((s) => s.customer === 'dan') || { leads: [] }).leads[0] || {};
+  check('the EO note with the open lead\'s own email is taken as right, and it is finished', !at.paused && at.events.includes('FINISHED:dan') && dan.callNotes === 'EMAIL ONLY LEAD: dan.davis@example.com', at.paused || [at.events, dan.callNotes]);
+  check('no page errors', errors.length === 0, errors);
+  await context.close();
+}
+
+// Email Only leads it must still know: one recorded under another agent's
+// name, one the present page shows nothing of (known once open), one
+// skipped earlier, and one SLA Manager never recorded (asked about, as its
+// lead has an email and no number).
+async function emailOnlyRecognised() {
+  console.log('\nEmail Only: every one of the agent\'s leads is recognised');
+  const call = (forename, surname, email) => ({ CallID: 1, Customer: { Forename: forename, Surname: surname, EmailAddress: email }, Dealer: { Name: 'Preston', Email: 'dealer@example.com' } });
+  const eoLead = (id) => ({ ID: `${id}-2`, CampaignName: 'Vauxhall - Email Only', OutcomeFullHierarchy: 'None', SourceName: 'AA Cars', notes: '' });
+  const { context, page, errors } = await openDesk({
+    status: 'Shift Start',
+    queue: ['hal', 'jo', 'kit', 'ivy'],
+    customers: [
+      { id: 'hal', name: 'Hal Hughes', email: 'hal@example.com', call: call('Hal', 'Hughes', 'hal@example.com'), leads: [eoLead('hal')] },
+      { id: 'jo', name: 'Jo Jones', email: 'jo@example.com', leads: [eoLead('jo')] },
+      { id: 'kit', name: 'Kit Kerr', email: 'kit@example.com', call: call('Kit', 'Kerr', 'kit@example.com'), leads: [eoLead('kit')] },
+      { id: 'ivy', name: 'Ivy Ince', email: 'ivy@example.com', leads: [eoLead('ivy')] }
+    ]
+  }, {
+    _leadResetSettings: { emailOnlyAgent: 'Agent One' },
+    _leadResetDeskProgress: { savedAt: new Date().toISOString(), pc: {}, eo: { 'kit@example.com': 'Skipped' }, st: {}, cl: {}, sk: {} },
+    _workToolsEmailOnlyAssigned: { savedAt: new Date().toISOString(), leads: [
+      { name: 'Hal Hughes', email: 'hal@example.com', campaign: 'Vauxhall - Email Only', agent: 'Agent One P' },
+      { name: 'Kit Kerr', email: 'kit@example.com', campaign: 'Vauxhall - Email Only', agent: 'Agent One' },
+      { name: 'Ivy Ince', email: 'ivy@example.com', campaign: 'Vauxhall - Email Only', agent: 'Agent One' }
+    ] }
+  });
+  await page.click('#_leadResetPanel [data-action=view][data-view=eo]');
+  await press(page, 'reviewFinish');
+  await page.click('#_leadResetPanel [data-action=startEo]');
+  const atJo = await settle(page);
+  check('one recorded under another spelling of the agent is worked without a stop', atJo.events.includes('FINISHED:hal') && !atJo.log.some((l) => /not one of/.test(l)), atJo.log);
+  check('one never recorded, with an email and no number, is asked about', /Jo Jones is not on SLA Manager's list of your Email Only leads, but the open lead has an email \(jo@example\.com\) and no number/.test(atJo.paused || '') && atJo.carryOnLabel === 'Yes, work it as Email Only', atJo.paused || atJo.log);
+  const joEvents = atJo.events.slice(atJo.events.indexOf('presented:jo'));
+  check('while it asks, it is only rejected (so it cannot dial) with the call outcome reset', /^presented:jo,reject:jo(,outcome:\(Select a Call Outcome\))+$/.test(joEvents.join()), joEvents);
+  await carryOn(page);
+  const out = await settle(page);
+  check('then it is worked as an Email Only lead', out.events.includes('FINISHED:jo') && ((out.snapshots.find((s) => s.customer === 'jo') || { leads: [{}] }).leads[0].callNotes === 'EMAIL ONLY LEAD: jo@example.com'), out.events);
+  check('one skipped earlier that presents again is worked', out.events.includes('FINISHED:kit'), out.events);
+  check('one the present page shows nothing of is found once open, and worked', out.log.some((l) => /Ivy Ince was found once the lead was open/.test(l)) && out.events.includes('FINISHED:ivy'), out.log);
+  check('no "not one of" stops, and the run ends after the last', !out.paused && !out.running && !out.log.some((l) => /not one of/.test(l)), out.paused || out.log);
+  const progress = (await stored(page, '_leadResetDeskProgress')) || {};
+  check('progress saved for all four', JSON.stringify(progress.eo) === JSON.stringify({ 'kit@example.com': 'Done', 'hal@example.com': 'Done', 'jo@example.com': 'Done', 'ivy@example.com': 'Done' }), progress.eo);
   check('no page errors', errors.length === 0, errors);
   await context.close();
 }
@@ -1445,7 +1491,7 @@ async function stuckOpen() {
 
 const tests = [postClosureNoReview, postClosureWithReview, postClosureAcrossLeads, postClosureOtherEmail, emailOnly, emailOnlyAlreadyOpen, secondLoadSkipAndStop, slowPage, notesPutBack, emailOnlyChecks,
   emailOnlyClearAndStop, pauseReopensThePanel, buttonBesideKonnectNotes, sharedStorage, realKonnectNotes, parkedCallsThroughManager, deskWaitsItsTurn, deskBeforeManager,
-  sendThroughPresents, sendThroughStop, sendThroughStayAvailable, sendThroughTwoOpenLeads, parkedMixedPass, emailOnlyByName, closeAll, stuckOpen];
+  sendThroughPresents, sendThroughStop, sendThroughStayAvailable, sendThroughTwoOpenLeads, parkedMixedPass, emailOnlyByName, emailOnlyRecognised, closeAll, stuckOpen];
 const only = process.argv.slice(2);
 for (const test of tests) {
   if (only.length && !only.includes(test.name)) continue;

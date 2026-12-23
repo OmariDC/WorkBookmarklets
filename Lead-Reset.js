@@ -432,6 +432,27 @@ const onCampaign = campaigns.length ? named.filter((x) => campaigns.includes(nor
 return onCampaign.length === 1 ? onCampaign[0] : null;
 }
 
+// Pure. True for a UK phone number, so an ID that happens to be long is
+// not taken for one.
+function phoneShaped(value) {
+return /^(?:\+?44|0)\d{9,10}$/.test(String(value == null ? '' : value).replace(/[\s().-]/g, ''));
+}
+
+// Pure. The phone numbers on a lead's own record (SalesLead), whatever the
+// field is called.
+function leadNumbers(lead) {
+if (!lead || typeof lead !== 'object') return [];
+return Object.keys(lead).filter((k) => /phone|mobile|landline|tel|number/i.test(k) && /^(string|number)$/.test(typeof lead[k]) && phoneShaped(lead[k])).map((k) => String(lead[k]).trim());
+}
+
+// Pure. Among a customer's open leads ([{email, numbers}]), the index of
+// the only one that is an Email Only lead by its details (an email and no
+// number), or -1.
+function emailOnlyByDetails(open) {
+const hits = (open || []).map((d, i) => (d && String(d.email || '').trim() && !(d.numbers || []).length ? i : -1)).filter((i) => i >= 0);
+return hits.length === 1 ? hits[0] : -1;
+}
+
 // Pure. Text to add after a box's contents so a shorthand sits on a line
 // of its own (Konnect Notes only expands a word that is alone on its line).
 function shorthandInsertion(value, word) {
@@ -456,12 +477,13 @@ const EMAIL_PATTERN = /[^\s@<>"'(),;:]+@[^\s@<>"'(),;:]+\.[a-z]{2,}/gi;
 
 // Pure. How the EO note in Call Notes stands against the assigned lead's
 // email: 'none' (no EO line), 'ok', 'missing' (a line with no email) or
-// 'other' with the email found. accepted is an email the agent confirmed.
+// 'other' with the email found. accepted: other emails that are right too
+// (the open lead's own, or one the agent confirmed).
 function emailOnlyNoteState(value, email, accepted) {
 const lines = String(value || '').split(/\n/).filter((l) => SHORTHAND_MARKERS.eo.test(l));
 if (!lines.length) return { state: 'none' };
 const found = lines.flatMap((l) => l.match(EMAIL_PATTERN) || []).map(normalise);
-const wanted = [normalise(email), normalise(accepted)].filter(Boolean);
+const wanted = [email].concat(accepted || []).map(normalise).filter(Boolean);
 if (wanted.length ? found.some((e) => wanted.includes(e)) : found.length) return { state: 'ok' };
 return found.length ? { state: 'other', found: found[found.length - 1] } : { state: 'missing' };
 }
@@ -753,6 +775,10 @@ emailOnlyNoteState('EMAIL ONLY LEAD:', 'dan@example.com').state,
 emailOnlyNoteState('EMAIL ONLY LEAD: old@example.com', 'dan@example.com')
 ], ['none', 'ok', 'missing', { state: 'other', found: 'old@example.com' }]);
 check('EO note: an email the agent confirmed passes', emailOnlyNoteState('EMAIL ONLY LEAD: old@example.com', 'dan@example.com', 'old@example.com').state, 'ok');
+check('EO note: the open lead\'s own email passes too, and an empty one adds nothing', [emailOnlyNoteState('EMAIL ONLY LEAD: own@example.com', 'dan@example.com', [undefined, 'Own@example.com']).state, emailOnlyNoteState('EMAIL ONLY LEAD: top@example.com', 'dan@example.com', [undefined, '']).state], ['ok', 'other']);
+check('Email Only by its details: UK numbers only, whatever the field is called', [phoneShaped('07700 900123'), phoneShaped('+44 7700 900123'), phoneShaped('00Qa200000EXAMPLE'), phoneShaped(1234567890123), leadNumbers({ MobileNumber: '07700 900123', LandlineNumber: '', WorkTel: '01632 960000', LeadNumber: 98765432101234, EmailAddress: 'a@example.com' })],
+[true, true, false, false, ['07700 900123', '01632 960000']]);
+check('Email Only by its details: the one open lead with an email and no number', [emailOnlyByDetails([{ email: 'a@example.com', numbers: [] }]), emailOnlyByDetails([{ email: 'a@example.com', numbers: ['07700 900123'] }]), emailOnlyByDetails([{ email: '', numbers: [] }, { email: 'b@example.com', numbers: [] }]), emailOnlyByDetails([{ email: 'a@example.com', numbers: [] }, { email: 'b@example.com', numbers: [] }])], [0, -1, 1, -1]);
 check('EO note: an older line does not hide a right one', emailOnlyNoteState('EMAIL ONLY LEAD: old@example.com\nEMAIL ONLY LEAD: dan@example.com', 'dan@example.com').state, 'ok');
 const linkNow = new Date('2026-11-11T10:00:30Z').getTime();
 check('link line: no state or an old one means SLA Manager is not running', [linkLineText(null, linkNow), linkLineText({ state: 'idle', at: '2026-11-11T09:59:59Z' }, linkNow)], [HUB_NOT_RUNNING, HUB_NOT_RUNNING]);
@@ -2012,6 +2038,15 @@ if (!await bringLeadIntoView(activity)) throw new NeedsYou('Open the Email Only 
 return open.length > 1 ? `Email Only lead found (${activity.CampaignName || 'picked by you'})` : 'Email Only lead found';
 }
 
+// A lead not on SLA Manager's list is only worked once the agent says it
+// is an Email Only lead. Skip lead leaves it to them.
+async function confirmUnlistedEmailOnly(ctx, lead) {
+if (!lead.unlisted) return '';
+if (ctx.unlistedOk) return 'You said it is an Email Only lead';
+throw new NeedsYou(`${lead.name} is not on SLA Manager's list of your Email Only leads, but the open lead has an email (${lead.email}) and no number, so it looks like one. Work it as an Email Only lead? Skip lead leaves it to you.`,
+{ carryOnLabel: 'Yes, work it as Email Only', confirms: 'Said a lead not on the list is an Email Only lead', onConfirm: () => { ctx.unlistedOk = true; } });
+}
+
 // Konnect Notes writes the email shown at the top of the page, which is
 // not always the assigned lead's, so the note is checked against the lead.
 async function writeEmailOnlyNote(ctx, lead) {
@@ -2019,12 +2054,14 @@ needKonnectNotes();
 const box = callNotesBoxOf(ctx.activity);
 const typeIt = { carryOnLabel: 'Typed it, check again', onConfirm: () => {} };
 if (!box) throw new NeedsYou('Could not find Call Notes. Type eo there and press space yourself.', typeIt);
-let note = emailOnlyNoteState(box.value, lead.email, ctx.noteEmailAccepted);
+// The open lead's own email is right too: SLA Manager's copy can be older.
+const accepted = () => [ctx.noteEmailAccepted, ctx.activity && ctx.activity.SalesLead && ctx.activity.SalesLead.EmailAddress];
+let note = emailOnlyNoteState(box.value, lead.email, accepted());
 if (note.state === 'ok') return ctx.wrote ? 'EO note checked' : 'EO note with this lead\'s email already in Call Notes';
 if (note.state === 'none') {
 if (!await typeShorthand(box, 'eo')) throw new NeedsYou('Konnect Notes did not write the note. Type eo in Call Notes and press space yourself.', typeIt);
 ctx.wrote = 'the EO note';
-note = emailOnlyNoteState(box.value, lead.email, ctx.noteEmailAccepted);
+note = emailOnlyNoteState(box.value, lead.email, accepted());
 if (note.state === 'ok') return 'EO written in Call Notes with this lead\'s email';
 }
 if (note.state === 'other') {
@@ -2060,6 +2097,7 @@ const unlessNational = (step) => ({ ...step, run: (ctx, lead) => (ctx && ctx.nat
 const EMAIL_ONLY_RUN = [
 { label: 'Press Reject (opens it without dialling)', run: rejectPresented },
 { label: 'Call outcome back to (Select a Call Outcome)', run: () => chooseCallOutcome(OUTCOME_NONE) },
+{ label: 'Check it is an Email Only lead', run: confirmUnlistedEmailOnly },
 { label: 'Find the Email Only lead', run: findEmailOnlyLead },
 { label: 'Park it if it is a National lead', run: parkIfNational },
 ...[
@@ -2555,6 +2593,41 @@ const me = emailOnlyMe();
 return emailOnlySaved().filter((l) => !me || l.agent === me).map((l) => ({ ...l, key: normalise(l.email) }));
 }
 
+// Every Email Only lead SLA Manager recorded, whoever it is under (one
+// that presents here is this agent's) and skipped ones too. Ones finished
+// here are left out, so the same customer's next lead is not taken for one.
+function emailOnlyAll() {
+const done = loadDeskProgress().eo;
+return emailOnlySaved().filter((l) => l && l.email).map((l) => ({ ...l, key: normalise(l.email) })).filter((l) => done[l.key] !== 'Done');
+}
+
+// The Email Only lead the customer open now is, from the open leads' own
+// details, which the page before Reject does not always show: one still to
+// do, else any SLA Manager recorded, else the one open lead with an email
+// and no number (the agent is asked before it is worked). why says why
+// there is none.
+async function emailOnlyOpenLead(left) {
+await settledLeads();
+const person = openPerson();
+const listed = matchEmailOnly(left, person) || matchEmailOnly(emailOnlyAll(), person);
+if (listed) return { lead: listed };
+const open = liveActivities().map(({ activity }) => activity).filter(isOpenLead);
+const details = open.map((a) => {
+const sales = (a && a.SalesLead) || {};
+return { name: String(sales.CustomerName || '').trim(), email: String(sales.EmailAddress || '').trim(), campaign: a.CampaignName || '', numbers: leadNumbers(sales) };
+});
+const index = emailOnlyByDetails(details);
+if (index >= 0) {
+const d = details[index];
+return { lead: { name: d.name || person.name || 'This customer', email: d.email, campaign: d.campaign, key: normalise(d.email), unlisted: true } };
+}
+const why = !open.length ? 'It has no open lead.'
+: details.some((d) => d.numbers.length) ? 'Its lead has a number on it, so it is not an Email Only lead.'
+: details.every((d) => !d.email) ? 'Its lead has no email address.'
+: 'It has more than one open lead with an email and no number.';
+return { why };
+}
+
 function sendThroughSaved() {
 const saved = readJson(SEND_THROUGH_KEY);
 return saved && isFresh(saved.savedAt) && Array.isArray(saved.leads) ? saved.leads.filter((l) => l && isFresh(l.checkedAt || saved.savedAt)) : [];
@@ -2637,7 +2710,7 @@ if (!await askToCarryOn(`No lead has presented for 3 minutes. Your status is ${c
 
 // The two runs that take leads as they present, and how each names its leads.
 const PRESENT_RUNS = {
-eo: { leads: () => emailOnlyLeads(), match: matchEmailOnly, steps: EMAIL_ONLY_RUN, yours: 'Email Only leads', one: 'Email Only lead', listed: 'the Email Only leads you assigned' },
+eo: { leads: () => emailOnlyLeads(), all: emailOnlyAll, opened: emailOnlyOpenLead, match: matchEmailOnly, steps: EMAIL_ONLY_RUN, yours: 'Email Only leads', one: 'Email Only lead', listed: 'the Email Only leads you assigned' },
 st: { leads: () => sendThroughLeads(), match: matchPresented, steps: SEND_THROUGH_RUN, yours: 'send through leads', one: 'send through lead', listed: 'your send through leads' }
 };
 
@@ -2669,18 +2742,20 @@ if (!onPresentPage() && !onCallPage() && !await waitForPresentedLead()) break;
 // a search) is worked the same way when they are on the list.
 const alreadyOpen = onCallPage() && !onPresentPage();
 if (alreadyOpen) await settledLeads();
-const openLead = alreadyOpen ? run.match(left(), openPerson()) : null;
+const openFound = !alreadyOpen ? null : run.opened ? await run.opened(left()) : { lead: run.match(left(), openPerson()) };
+const openLead = openFound && openFound.lead;
 if (alreadyOpen && !openLead) {
-if (!await askToCarryOn(`The customer open now is not one of ${run.listed}. Finish it yourself; your next ${run.one} will be picked up after.`, 'Done, wait for the next')) break;
+if (!await askToCarryOn(`The customer open now is not one of ${run.listed}.${openFound.why ? ` ${openFound.why}` : ''} Finish it yourself; your next ${run.one} will be picked up after.`, 'Done, wait for the next')) break;
 // Still the same customer: wait for them to go before looking again.
 if (onCallPage() && !await waitFor(() => state.stopRequested || !onCallPage(), 180000, 500)) continue;
 continue;
 }
 const presented = alreadyOpen ? openPerson() : presentedPerson();
-const lead = alreadyOpen ? openLead : run.match(left(), presented);
+let lead = alreadyOpen ? openLead : run.match(left(), presented) || (run.all ? run.match(run.all(), presented) : null);
 if (!lead) {
-// Rejected and reset all the same, so it cannot dial unnoticed, then
-// left for the agent: nothing else on it is changed.
+// Rejected and reset all the same, so it cannot dial unnoticed. Open,
+// its own details are read again; when it is still not known it is
+// left for the agent, with nothing else on it changed.
 let opened = true;
 try {
 await rejectPresented();
@@ -2689,22 +2764,30 @@ await chooseCallOutcome(OUTCOME_NONE);
 if (halted || error instanceof Halted) return;
 opened = false;
 }
+const found = opened && run.opened ? await run.opened(left()) : null;
+lead = found && found.lead;
+if (lead && !lead.unlisted) addLog(`${lead.name} was found once the lead was open`);
+if (!lead) {
+const why = found && found.why ? ` ${found.why}` : '';
 addLog(`A lead that is not one of your ${run.yours} presented (read as ${presented.name || 'no name'}, ${presented.emails.length} email${presented.emails.length === 1 ? '' : 's'} on the page); ${opened ? 'rejected so it does not dial, and' : ''} left to you`);
 const message = opened
-? `This lead is not one of ${run.listed}. It has been rejected so it does not dial, and the call outcome is back to (Select a Call Outcome). Deal with it yourself and finish or park it, then carry on to wait for the next.`
+? `This lead is not one of ${run.listed}.${why} It has been rejected so it does not dial, and the call outcome is back to (Select a Call Outcome). Deal with it yourself and finish or park it, then carry on to wait for the next.`
 : `This lead is not one of ${run.listed}, and it could not be rejected. Reject it yourself before it dials, deal with it, then carry on to wait for the next.`;
 if (!await askToCarryOn(message, 'Done, wait for the next')) break;
 continue;
 }
+}
+const counted = left().some((l) => l.key === lead.key);
 state.deskLead = lead;
-state.ctx = { log: addLog, settings, leftAfterThis: left().length - 1 };
+// A lead not on the list still to do leaves them all to come.
+state.ctx = { log: addLog, settings, leftAfterThis: left().length - (counted ? 1 : 0) };
 addLog(`Started ${lead.name}`);
 let outcome = await runLeadSteps(lead, run.steps);
 if (!outcome) break;
 if (outcome === 'Done' && state.ctx && state.ctx.national) outcome = 'Parked (National)';
 progress[mode][lead.key] = outcome;
 saveDeskProgress(progress);
-state.deskCount.done++;
+if (counted) state.deskCount.done++;
 addLog(`${outcome}: ${lead.name}`);
 if (outcome === 'Skipped' && onCallPage() && !await askToCarryOn(skippedMessage('the next one can present'), 'Done, wait for the next')) break;
 resting = outcome === 'Done' && left().length > 0 && state.ctx.nextStatus === STATUS_WHILE_RESETTING;
