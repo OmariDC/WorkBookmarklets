@@ -1405,9 +1405,47 @@ async function closeAll() {
   await context.close();
 }
 
+// Stuck leads from SLA Manager: Open on this desk searches for the customer
+// under New Manual Outbound Call and presses Select, then stops there.
+async function stuckOpen() {
+  console.log('\nStuck leads: open on this desk');
+  const lead = (id, campaign, outcome = 'None') => ({ ID: id, CampaignName: campaign, OutcomeFullHierarchy: outcome, SourceName: 'Website', notes: '' });
+  const saved = { savedAt: new Date().toISOString(), leads: [
+    { id: 'sla|Gus', why: 'unassigned', state: 'stuck', agent: 'Agent One P', row: 2, name: 'Gus Green', phone: '07700900141', email: 'gus.green@example.com', reg: 'AB12CDE', source: 'Website', campaign: 'Vauxhall - Enquiry - Used', firstSeen: Date.now() - 300000, lastSeen: Date.now() },
+    { id: 'sla|Zed', why: 'refused', state: 'refused', agent: '', row: 0, name: 'Zed Nobody', phone: '07700900149', email: '', notice: 'Already in a queue', firstSeen: Date.now(), lastSeen: Date.now() }
+  ] };
+  const { context, page, errors } = await openDesk({
+    status: 'Available',
+    customers: [{ id: 'gus', name: 'Gus Green', email: 'gus.green@example.com', phone: '07700 900141', leads: [lead('gus-1', 'DS - Enquiry - New'), lead('gus-2', 'Vauxhall - Enquiry - Used')] }]
+  }, { _slaStuckLeads: saved });
+  const tabs = await page.evaluate(() => Array.from(document.querySelector('#_leadResetPanel').shadowRoot.querySelectorAll('.tab')).map((t) => t.textContent));
+  check('a Stuck tab shows with its count while SLA Manager lists stuck leads', tabs.join() === 'Re setup,Post Closure,Email Only,Send through,Close all,Stuck2', tabs);
+  await page.click('#_leadResetPanel [data-action=view][data-view=sk]');
+  const view = await shadowText(page, '.list');
+  check('each with whose queue, the number, and its state', /Gus Green\s*Stuck\s*Agent One P's queue, row 2 · 07700 900141/.test(view || '') && /Zed Nobody\s*Refused\s*Queue not known · 07700 900149/.test(view || ''), view);
+  await page.click('#_leadResetPanel [data-action=openStuck][data-key="sla|Gus"]');
+  await page.waitForFunction(() => /Opened Gus Green/.test(window._leadResetState.log.join('\n')) || !!document.querySelector('#_leadResetPanel').shadowRoot.querySelector('.notice'), null, { timeout: 40000 }).catch(() => {});
+  const out = await settle(page);
+  check('Shift Start first, then New Manual Outbound Call, a search by the number and Select', out.events[0] === 'status:Shift Start' && after(out.events, 'manual-outbound', 'search:07700900141') && after(out.events, 'search:07700900141', 'select:gus'), out.events);
+  check('it stops in the customer, on the stuck lead\'s tab, and presses nothing else', await page.evaluate(() => /#!\/call\//.test(location.hash)) && !out.events.some((e) => /FINISHED|PARK|outcome|dial/i.test(e)) && out.events.includes('tab:gus-2') && out.log.some((l) => /Opened Gus Green on the Vauxhall - Enquiry - Used lead\. Nothing else was pressed/.test(l)), [out.events, out.log]);
+  check('marked Opened on this desk', ((await stored(page, '_leadResetDeskProgress')) || {}).sk['sla|Gus'] === 'Opened' && /Gus Green\s*Opened/.test(await shadowText(page, '.list') || ''), await stored(page, '_leadResetDeskProgress'));
+  await page.click('#_leadResetPanel [data-action=openStuck][data-key="sla|Zed"]');
+  await page.waitForFunction(() => !!document.querySelector('#_leadResetPanel').shadowRoot.querySelector('.notice'), null, { timeout: 10000 }).catch(() => {});
+  const notice = await shadowText(page, '.notice');
+  check('with a customer open it says to finish or park first, and searches nothing', /A customer is open\. Finish or park the call first/.test(notice || '') && !(await page.evaluate(() => window.events)).includes('search:07700900149'), notice);
+  await page.evaluate(() => { location.hash = '#!/idle'; });
+  await new Promise((r) => setTimeout(r, 300));
+  await page.click('#_leadResetPanel [data-action=openStuck][data-key="sla|Zed"]');
+  await page.waitForFunction(() => /was not found/.test(window._leadResetState.log.join('\n')), null, { timeout: 40000 }).catch(() => {});
+  const notFound = await shadowText(page, '.notice');
+  check('one not found by number or name says so, to search by hand', /Zed Nobody was not found by number, email or name/.test(notFound || '') && (await page.evaluate(() => window.events)).includes('search:07700900149'), notFound);
+  check('no page errors', errors.length === 0, errors);
+  await context.close();
+}
+
 const tests = [postClosureNoReview, postClosureWithReview, postClosureAcrossLeads, postClosureOtherEmail, emailOnly, emailOnlyAlreadyOpen, secondLoadSkipAndStop, slowPage, notesPutBack, emailOnlyChecks,
   emailOnlyClearAndStop, pauseReopensThePanel, buttonBesideKonnectNotes, sharedStorage, realKonnectNotes, parkedCallsThroughManager, deskWaitsItsTurn, deskBeforeManager,
-  sendThroughPresents, sendThroughStop, sendThroughStayAvailable, sendThroughTwoOpenLeads, parkedMixedPass, emailOnlyByName, closeAll];
+  sendThroughPresents, sendThroughStop, sendThroughStayAvailable, sendThroughTwoOpenLeads, parkedMixedPass, emailOnlyByName, closeAll, stuckOpen];
 const only = process.argv.slice(2);
 for (const test of tests) {
   if (only.length && !only.includes(test.name)) continue;

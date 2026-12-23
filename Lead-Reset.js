@@ -729,6 +729,8 @@ const rowsFound = [{ name: 'Dan Davis', phone: '07700900111', email: 'dan@exampl
 check('close all: the search row by number, the name splitting a shared number, else email', [chooseCustomerRow(rowsFound, { name: 'Eve Evans', phone: '07700 900222' }), chooseCustomerRow(rowsFound, { name: 'Dee Davis', phone: '07700900111' }), chooseCustomerRow(rowsFound, { name: 'Dan Davis', phone: '', email: 'DAN@example.com' })], [2, 1, 0]);
 check('close all: a name search takes only a matching name, once', [chooseCustomerRow(rowsFound.slice(2), { name: 'Mr Eve Evans' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Fay Fox' }, true), chooseCustomerRow(rowsFound.slice(2), { name: 'Eve Evans' }, false)], [0, -1, -1]);
 check('close all: only open MB Mail leads on the customer', closableLeads([{ OutcomeFullHierarchy: 'None', SalesLead: { SourceName: 'MB Mail' } }, { OutcomeFullHierarchy: 'Sales -> S&Y Invalid lead drop', SalesLead: { SourceName: 'MB Mail', IsCompleted: false } }, { OutcomeFullHierarchy: 'None', SalesLead: { SourceName: 'Robins & Day Website' } }]).length, 1);
+check('stuck: whose queue, why and the label, in words', [stuckQueueText({ agent: 'Agent One P', row: 3 }), stuckQueueText({ agent: '' }), stuckWhyText({ why: 'unassigned' }), stuckWhyText({ why: 'passed' }), stuckWhyText({ why: 'refused', notice: 'Already in a queue' }), stuckStatus({ state: 'stuck' }, ''), stuckStatus({ state: 'checking' }, ''), stuckStatus({ state: 'refused' }, ''), stuckStatus({ state: 'stuck' }, 'Opened'), spacedPhone('07700900123'), spacedPhone('+447700900123')],
+["Agent One P's queue, row 3", 'Queue not known', 'In the queue, but unassigned on the list', 'Passed over in the queue: rows after it are done', 'Konnect would not assign it: "Already in a queue"', 'Stuck', 'Checking', 'Refused', 'Opened', '07700 900123', '+447700900123']);
 check('close all: only unassigned MB Mail leads', closeAllFrom([{ name: 'A', source: 'MB Mail', agent: '' }, { name: 'B', source: 'mb  mail', agent: '' }, { name: 'C', source: 'MB Mail', agent: 'Agent One' }, { name: 'D', source: 'Website', agent: '' }]).map((l) => l.name), ['A', 'B']);
 check('any name read from the lead counts', matchEmailOnly(assigned, { name: 'Agent Person', names: ['Eve Evans'], emails: [] }), assigned[1]);
 check('shorthand goes on a line of its own', [shorthandInsertion('', 'cad'), shorthandInsertion('Notes', 'cad'), shorthandInsertion('Notes ', 'cad'), shorthandInsertion('Notes\n', 'eo')], ['cad', '\ncad', '\ncad', 'eo']);
@@ -2579,7 +2581,7 @@ return sendThroughLeadsFrom(sendThroughSaved(), sendThroughMe());
 
 function loadDeskProgress() {
 const p = readJson(DESK_PROGRESS_KEY);
-return p && isFresh(p.savedAt) ? { savedAt: p.savedAt, pc: p.pc || {}, eo: p.eo || {}, st: p.st || {}, cl: p.cl || {} } : { savedAt: new Date().toISOString(), pc: {}, eo: {}, st: {}, cl: {} };
+return p && isFresh(p.savedAt) ? { savedAt: p.savedAt, pc: p.pc || {}, eo: p.eo || {}, st: p.st || {}, cl: p.cl || {}, sk: p.sk || {} } : { savedAt: new Date().toISOString(), pc: {}, eo: {}, st: {}, cl: {}, sk: {} };
 }
 function saveDeskProgress(progress) {
 progress.savedAt = new Date().toISOString();
@@ -2899,6 +2901,92 @@ endRun();
 }
 
 // ===================================================================
+// STUCK LEADS
+//
+// SLA Manager lists the leads Konnect will not present: in an agent's
+// queue while the list shows them unassigned, passed over in a queue, or
+// refused when assigning with "already in a queue". The only way in is a
+// search under New Manual Outbound Call, so Open does that search here and
+// presses Select (which does not dial), then stops in the customer.
+// ===================================================================
+
+const STUCK_LEADS_KEY = '_slaStuckLeads';
+
+function stuckLeads() {
+const saved = readJson(STUCK_LEADS_KEY);
+if (!saved || !isFresh(saved.savedAt) || !Array.isArray(saved.leads)) return [];
+return saved.leads.filter((l) => l && l.id).map((l) => ({ ...l, key: l.id }));
+}
+
+// Pure. A number written the usual way: 07700 900123.
+function spacedPhone(value) {
+const digits = String(value || '').replace(/\D/g, '');
+return digits.length === 11 && digits[0] === '0' ? `${digits.slice(0, 5)} ${digits.slice(5)}` : String(value || '');
+}
+
+// Pure. Whose queue a stuck lead is in, and why it is stuck, in words.
+function stuckQueueText(lead) {
+return lead.agent ? `${lead.agent}'s queue${lead.row ? `, row ${lead.row}` : ''}` : 'Queue not known';
+}
+function stuckWhyText(lead) {
+if (lead.why === 'refused') return `Konnect would not assign it${lead.notice ? `: "${lead.notice}"` : ''}`;
+if (lead.why === 'passed') return 'Passed over in the queue: rows after it are done';
+return 'In the queue, but unassigned on the list';
+}
+
+// Pure. The list label: this desk's mark, else how sure SLA Manager is.
+function stuckStatus(lead, mark) {
+if (mark) return mark;
+return lead.state === 'stuck' ? 'Stuck' : lead.state === 'refused' ? 'Refused' : 'Checking';
+}
+
+// The open lead on the customer that is the stuck one, by its campaign,
+// when only one matches. Returns its campaign once shown, else ''.
+async function showStuckLeadTab(lead) {
+const want = normalise(lead.campaign);
+if (!want) return '';
+const open = (await settledLeads()).map(({ activity }) => activity).filter(isOpenLead);
+const hits = open.filter((a) => normalise(a.CampaignName) === want);
+if (hits.length !== 1) return '';
+return await bringLeadIntoView(hits[0]) ? hits[0].CampaignName : '';
+}
+
+// From the idle screen: Shift Start when Available (so nothing presents
+// during the search), then the search and Select. Stops in the customer.
+async function openStuckLead(lead) {
+if (state.running || state.checking) return;
+state.checking = true;
+state.notice = null;
+ui.stuckOpening = lead.key;
+render();
+try {
+if (onCallPage()) throw new NeedsYou('A customer is open. Finish or park the call first, then press Open again.');
+if (onPresentPage()) throw new NeedsYou('A lead is presenting. Deal with it first, then press Open again.');
+if (isAvailable()) addLog(await ensureShiftStart());
+if (!await searchAndOpenForClose(lead)) {
+const text = `${lead.name || 'The customer'} was not found by number, email or name. Search for them yourself with the details in the Stuck list.`;
+addLog(text);
+state.notice = { text, shiftStart: false };
+return;
+}
+const tab = await showStuckLeadTab(lead);
+const progress = loadDeskProgress();
+progress.sk[lead.key] = 'Opened';
+saveDeskProgress(progress);
+addLog(`Opened ${lead.name || 'the customer'}${tab ? ` on the ${tab} lead` : ''}. Nothing else was pressed: work it as usual.`);
+} catch (error) {
+if (!halted && !(error instanceof Halted)) {
+addLog(error.message);
+state.notice = { text: error.message, shiftStart: false };
+}
+} finally {
+state.checking = false;
+ui.stuckOpening = null;
+render();
+}
+}
+
+// ===================================================================
 // PANEL
 // ===================================================================
 
@@ -2988,6 +3076,7 @@ button.av:hover { box-shadow: 0 0 0 2px var(--acc); }
 .meta { grid-column: 1 / 3; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .r .more { grid-column: 2; display: none; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); font-size: 12px; }
 .r.open .more { display: block; }
+.ract { grid-column: 2; display: flex; gap: 6px; margin-top: 6px; }
 .r.open .meta, .r.open .nm { white-space: normal; overflow-wrap: anywhere; }
 dl.kv { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
@@ -3074,8 +3163,8 @@ function chip(text, kind, extraClass) {
 return `<span class="chip${kind ? ' ' + kind : ''}${extraClass ? ' ' + extraClass : ''}">${escapeHtml(text)}</span>`;
 }
 
-const TAG_CLASS = { Done: 'done', Next: 'next', Skipped: 'ck', Waiting: 'wait', Working: 'next', 'Needs you': 'ck' };
-const AVATAR_CLASS = { Done: 'grn', Waiting: 'gry', Skipped: 'amb', 'Needs you': 'amb' };
+const TAG_CLASS = { Done: 'done', Next: 'next', Skipped: 'ck', Waiting: 'wait', Working: 'next', 'Needs you': 'ck', Opened: 'done', Stuck: 'ck', Refused: 'ck', Checking: 'wait', Opening: 'next' };
+const AVATAR_CLASS = { Done: 'grn', Waiting: 'gry', Skipped: 'amb', 'Needs you': 'amb', Opened: 'grn', Stuck: 'amb', Refused: 'amb', Checking: 'gry' };
 
 function initials(name) {
 return stripNameTitle(name).split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?';
@@ -3178,14 +3267,17 @@ re: leads.filter((l) => !progress.byActivity[l.activityId]).length,
 pc: splitMineNow(sendBackLeads()).mine.filter((l) => !desk.pc[l.key]).length,
 eo: emailOnlyLeads().filter((l) => !desk.eo[l.key]).length,
 st: sendThroughLeads().filter((l) => !desk.st[l.key]).length,
-cl: closeAllLeads().filter((l) => !desk.cl[l.key]).length
+cl: closeAllLeads().filter((l) => !desk.cl[l.key]).length,
+sk: stuckLeads().filter((l) => !desk.sk[l.key]).length
 };
 }
 
 function renderTabs(counts) {
 const view = ui.view || 're';
 const tab = (key, label) => `<button type="button" class="tab${view === key ? ' on' : ''}" role="tab" data-action="view" data-view="${key}" aria-selected="${view === key}">${label}${counts[key] ? `<em>${counts[key]}</em>` : ''}</button>`;
-return `<div class="tabs" role="tablist" aria-label="Choose a run">${tab('re', 'Re setup')}${tab('pc', 'Post Closure')}${tab('eo', 'Email Only')}${tab('st', 'Send through')}${tab('cl', 'Close all')}</div>`;
+// Stuck shows only while SLA Manager has listed some.
+const stuck = view === 'sk' || stuckLeads().length > 0;
+return `<div class="tabs" role="tablist" aria-label="Choose a run">${tab('re', 'Re setup')}${tab('pc', 'Post Closure')}${tab('eo', 'Email Only')}${tab('st', 'Send through')}${tab('cl', 'Close all')}${stuck ? tab('sk', 'Stuck') : ''}</div>`;
 }
 
 // Which lead a list row stands for. The key is kept in the row so the
@@ -3197,13 +3289,15 @@ function listLead(run, key) {
 if (run === 'pc') return sendBackLeads().find((l) => l.key === key) || null;
 if (run === 'eo') return emailOnlyLeads().find((l) => l.key === key) || null;
 if (run === 'st') return sendThroughLeads().find((l) => l.key === key) || null;
+if (run === 'sk') return stuckLeads().find((l) => l.key === key) || null;
 return leadsToDo().find((l) => reKey(l) === key) || null;
 }
 
 // Two lines per person: name and state, then the detail. The initials open
 // the actions; the row itself opens for more.
 // flag: a second tag before the state, for a row that needs saying more.
-function listRow(run, key, name, detail, status, more, flag) {
+// act: buttons shown under the row at all times.
+function listRow(run, key, name, detail, status, more, flag, act) {
 const id = `${run}:${key}`;
 const open = ui.openRows.has(id);
 const attrs = `data-run="${run}" data-key="${escapeHtml(key)}"`;
@@ -3211,7 +3305,7 @@ const kv = more.filter((pair) => pair[1]).map((pair) => `<dt>${escapeHtml(pair[0
 return `<div class="r${open ? ' open' : ''}">
 <button type="button" class="av ${AVATAR_CLASS[status] || ''}" data-action="who" ${attrs} title="Actions for ${escapeHtml(name)}" aria-haspopup="true">${escapeHtml(initials(name))}</button>
 <button type="button" class="rmain" data-action="row" ${attrs} aria-expanded="${open}" title="Show or hide details"><span class="nm">${escapeHtml(name)}</span>${flag ? `<span class="tgs"><span class="tag ck">${escapeHtml(flag)}</span>` : ''}<span class="tag ${TAG_CLASS[status] || 'wait'}">${escapeHtml(status)}</span>${flag ? '</span>' : ''}<span class="meta">${escapeHtml(detail)}</span></button>
-<div class="more"><dl class="kv">${kv}</dl></div>
+<div class="more"><dl class="kv">${kv}</dl></div>${act ? `<div class="ract">${act}</div>` : ''}
 </div>`;
 }
 
@@ -3335,6 +3429,25 @@ return `From SLA Manager's lists at ${at}: ${mb.length} MB Mail lead${mb.length 
 }
 
 // TEMPORARY: the Close all tab.
+function renderStuckView() {
+const leads = stuckLeads();
+const done = loadDeskProgress().sk;
+const left = leads.filter((l) => !done[l.key]).length;
+const busy = state.running || state.checking;
+const rows = leads.map((l) => {
+const opening = ui.stuckOpening === l.key;
+const status = opening ? 'Opening' : stuckStatus(l, done[l.key]);
+const open = `<button type="button" class="btn ${done[l.key] ? 'sec' : 'primary'}" data-action="openStuck" data-run="sk" data-key="${escapeHtml(l.key)}"${busy ? ' disabled' : ''}>${opening ? 'Opening...' : done[l.key] ? 'Open again' : 'Open on this desk'}</button>`;
+return listRow('sk', l.key, l.name || 'No name', [stuckQueueText(l), spacedPhone(l.phone) || l.email].filter(Boolean).join(' · '), status, [
+['Why', stuckWhyText(l)], ['Number', spacedPhone(l.phone)], ['Email', l.email], ['Reg', l.reg], ['Source', l.source], ['Campaign', l.campaign]
+], '', open);
+}).join('');
+return [`<div class="card col stuck">
+<div class="big-count"><strong>${left}</strong><span>stuck lead${left === 1 ? '' : 's'} from SLA Manager</span></div>
+<div class="muted small">In an agent's queue, but Konnect will not present them. Open on this desk searches for the customer under New Manual Outbound Call by the number (else email, else name) and presses Select, which does not dial, then stops in the customer. Nothing else is pressed. If you are Available it goes to Shift Start first, so nothing presents during the search.</div>
+</div>`, leads.length ? `<div class="list">${rows}</div>` : '<div class="muted small">None now. SLA Manager lists them when it reads the queues or Konnect refuses an assign.</div>'];
+}
+
 function renderCloseAllView() {
 const leads = closeAllLeads();
 const done = loadDeskProgress().cl;
@@ -3611,6 +3724,7 @@ parts.push(renderTabs(counts));
 if (ui.view === 'pc') parts.push(...renderSendBackView());
 else if (ui.view === 'eo') parts.push(...renderEmailOnlyView());
 else if (ui.view === 'cl') parts.push(...renderCloseAllView());
+else if (ui.view === 'sk') parts.push(...renderStuckView());
 else if (ui.view === 'st') parts.push(...renderSendThroughView());
 else parts.push(...renderReSetupView(source, leads, progress));
 parts.push(activityFold());
@@ -3754,6 +3868,7 @@ function whoMenuHtml(run, key) {
 const lead = listLead(run, key);
 if (!lead) return '';
 const attrs = `data-run="${run}" data-key="${escapeHtml(key)}"`;
+if (run === 'sk') return `<div class="mh">${escapeHtml(lead.name || 'No name')}</div>${menuItem('openStuck', 'phone', 'Open on this desk', attrs)}${menuItem('copyDetails', 'copy', 'Copy details', attrs)}`;
 // A lead dealt with outside the tool can be ticked off by hand, and put back.
 const tick = listMark(run, lead) ? menuItem('unmark', 'reset', 'Put back on the list', attrs) : menuItem('markDone', 'ok', run === 're' ? 'Already set up: tick it off' : 'Already done: tick it off', attrs);
 return `<div class="mh">${escapeHtml(lead.name)}</div>${tick}${run === 'pc' || run === 'st' ? menuItem('openParked', 'phone', 'Open from Parked Calls', attrs) : ''}${menuItem('copyDetails', 'copy', 'Copy details', attrs)}`;
@@ -3791,6 +3906,7 @@ const lines = [lead.name];
 if (run === 'pc') lines.push(`Send back through: ${lead.reason} (${lead.shorthand.toUpperCase()})`, lead.phone, lead.email);
 else if (run === 'eo') lines.push(lead.campaign || 'Email Only', lead.email, lead.phone);
 else if (run === 'st') lines.push(`Send through: ${sendThroughDetail(lead)}`, lead.campaign, lead.phone, lead.email);
+else if (run === 'sk') lines.push(lead.phone, lead.email, lead.reg ? `Reg ${lead.reg}` : '', lead.source, lead.campaign, `${stuckQueueText(lead)}: ${stuckWhyText(lead)}`);
 else lines.push(lead.campaign, lead.reg ? `Reg ${lead.reg}` : '', lead.activityId ? `Lead ${lead.activityId}` : '');
 return lines.filter(Boolean).join('\n');
 }
@@ -4170,7 +4286,7 @@ return;
 if (action === 'clearStop') { clearAndStop(); return; }
 if (action === 'report') {
 // Names never leave the page: every known customer name is replaced.
-const names = leadsToDo().map((l) => l.name).concat(state.hereLead ? [state.hereLead.name] : [], sendBackLeads().map((l) => l.name), emailOnlySaved().map((l) => l.name), sendThroughSaved().map((l) => l.name)).filter(Boolean);
+const names = leadsToDo().map((l) => l.name).concat(state.hereLead ? [state.hereLead.name] : [], sendBackLeads().map((l) => l.name), emailOnlySaved().map((l) => l.name), sendThroughSaved().map((l) => l.name), stuckLeads().map((l) => l.name)).filter(Boolean);
 const redact = (line) => names.reduce((text, name) => text.split(name).join('<customer>'), String(line));
 const where = state.running ? `running ${state.mode || ''} step ${state.stepIndex + 1}${state.paused ? ', needs you: ' + state.paused.message : ''}` : 'idle';
 reportProblem('Lead Re setup', redact(where), state.log.map(redact));
@@ -4229,6 +4345,11 @@ if (action === 'start') { runAll(); return; }
 if (action === 'startPc') { runSendBack(); return; }
 if (action === 'startEo') { runEmailOnly(); return; }
 if (action === 'startCloseAll') { runCloseAll(); return; }
+if (action === 'openStuck') {
+const lead = listLead('sk', key);
+if (lead) openStuckLead(lead);
+return;
+}
 if (action === 'checkParked') { checkParkedOnLive(); return; }
 if (action === 'checkLead') {
 const chosen = hereChoice();

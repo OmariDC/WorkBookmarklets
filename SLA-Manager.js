@@ -1043,8 +1043,17 @@ function stuckLists() {
 return [[PAGE_SLA, currentCustomers], [PAGE_PENDING, currentPendingCustomers]].filter(([, leads]) => leads && leads.length).map(([list, leads]) => ({ list, leads }));
 }
 
+// Ones sorted out are dropped from storage too, so Lead Re setup's Stuck
+// tab, which has no lists of its own, does not offer them.
 function currentStuckLeads() {
-try { return liveStuckLeads(loadStuckLeads(), stuckLists()); } catch (error) { return []; }
+try {
+const stored = loadStuckLeads();
+const live = liveStuckLeads(stored, stuckLists());
+if (live.length !== stored.leads.length) saveStuckLeads({ ...stored, leads: live });
+return live;
+} catch (error) {
+return [];
+}
 }
 
 // List lead keys not to assign: Konnect refuses them, or an agent has
@@ -3787,7 +3796,7 @@ return `<div class="sla-bk sla-stk" data-stuck="${id}" data-state="${escapeHtml(
 </div>`;
 }).join('');
 return `<div id="_slaStuck" class="sla-card">
-<span class="sla-small">Leads Konnect will not present. The only way in is New Manual Outbound Call on the agent desktop: search by the number (or email), then Select. Found by reading the queues (each agent's last 10 rows) and by Konnect's "already in a queue" notice when assigning.</span>
+<span class="sla-small">Leads Konnect will not present. The only way in is New Manual Outbound Call on the agent desktop: Open on this desk in Lead Re setup's Stuck tab does the search and Select for you, or search by the number (or email) yourself. Found by reading the queues (each agent's last 10 rows) and by Konnect's "already in a queue" notice when assigning.</span>
 <span class="sla-bkbtns"><button type="button" class="sla-sec" data-act="read" onclick="window._checkAgentQueuePositions(this)">Read queues again</button>${leads.length > 1 ? `<button type="button" class="sla-sec sla-copy" data-copy="every" onclick="window._copyStuck(this)">Copy all</button>` : ''}</span>
 ${rows || '<span class="sla-small">None now.</span>'}
 </div>`;
