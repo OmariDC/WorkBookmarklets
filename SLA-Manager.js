@@ -3421,32 +3421,54 @@ return tally;
 // Pure. The Team today rows, one per agent, by name. names: the agents
 // online. Done is the count from the agent's queue where the Queue has been
 // read today (it includes leads this tool did not assign); otherwise the
-// guess from the lead list, marked "about".
+// guess from the lead list. Queue by Agent writes a name its own way (with a
+// letter after it, say), so its names are joined to the others by their
+// words, as for the queue counts.
 function teamTodayRows(names, tally, queueDone) {
 const queue = (queueDone && queueDone.agents) || {};
 const display = {};
-names.forEach((name) => { display[normalizeAgentName(name)] = name; });
-Object.keys(queue).forEach((key) => { if (!display[key]) display[key] = queue[key].name; });
-Object.keys(tally).forEach((key) => { if (!display[key]) display[key] = tally[key].name; });
-return Object.keys(display).filter(Boolean).sort().map((key) => {
+names.forEach((name) => { const key = normalizeAgentName(name); if (key && !display[key]) display[key] = name; });
+Object.keys(tally).forEach((key) => { if (key && !display[key]) display[key] = tally[key].name; });
+const queueEntries = Object.keys(queue).map((key) => ({ agentName: queue[key].name || key, key }));
+const queueFor = {};
+const used = new Set();
+Object.keys(display).forEach((key) => {
+const hit = queueEntryForAgent(display[key], queueEntries);
+if (hit && !used.has(hit.key)) { queueFor[key] = queue[hit.key]; used.add(hit.key); }
+});
+queueEntries.forEach((q) => { if (!used.has(q.key) && q.key && !display[q.key]) { display[q.key] = q.agentName; queueFor[q.key] = queue[q.key]; } });
+return Object.keys(display).sort().map((key) => {
 const row = tally[key] || { total: 0, tiers: [0, 0, 0, 0], done: 0, back: 0 };
 const tiered = row.tiers.reduce((sum, n) => sum + n, 0);
-const untiered = row.total - tiered;
-const assigned = row.total === 0 ? '0' : `${row.total}${tiered ? ` (${row.tiers.join(' / ')})` : ''}${tiered && untiered ? ` + ${untiered} no tier` : ''}`;
-return { name: display[key], assigned, done: queue[key] ? String(queue[key].ids.length) : `about ${row.done}`, back: String(row.back) };
+const fromQueue = queueFor[key];
+return { name: display[key], total: row.total, tiers: row.tiers.slice(), pending: row.total - tiered, done: fromQueue ? (fromQueue.ids || []).length : row.done, doneGuess: !fromQueue, back: row.back };
 });
+}
+
+// Pure. A Team today row in words: the three counts, then the tiers of the
+// leads assigned (none when nothing was assigned).
+function teamRowWords(r) {
+const counts = `${r.total} assigned, ${r.doneGuess ? 'about ' : ''}${r.done} done, ${r.back} sent back`;
+const tiers = r.tiers.map((n, i) => (n ? `Tier ${i + 1}: ${n}` : '')).filter(Boolean);
+if (r.pending) tiers.push(`Pending: ${r.pending}`);
+return { counts, tiers };
 }
 
 function renderTeamToday() {
 const rows = teamTodayRows(getAgentRoster().map((a) => a.name), fairShareTally(todaysAssignmentLog()), loadQueueDone());
+const n = (value) => `<b>${escapeHtml(String(value))}</b>`;
 const body = rows.length
-? `<div class="sla-team" role="table" aria-label="Team today">
-<div role="row"><span class="h" role="columnheader">Agent</span><span class="h" role="columnheader" title="Leads this tool assigned to the agent today, then how many in Tier 1 / Tier 2 / Tier 3 / Tier 4">Assigned (by tier)</span><span class="h" role="columnheader">Done</span><span class="h" role="columnheader" title="Assigned by this tool, then seen unassigned or with someone else, as Clear Queue leaves them">Sent back</span></div>
-${rows.map((r) => `<div role="row" data-agent="${escapeHtml(r.name)}"><span role="cell" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span><span role="cell" data-label="Assigned" title="Leads this tool assigned today, then Tier 1 / Tier 2 / Tier 3 / Tier 4">${escapeHtml(r.assigned)}</span><span role="cell" data-label="Done">${escapeHtml(r.done)}</span><span role="cell" data-label="Sent back">${escapeHtml(r.back)}</span></div>`).join('')}
+? `<div class="sla-team" role="list" aria-label="Team today">
+${rows.map((r) => {
+const words = teamRowWords(r);
+return `<div role="listitem" data-agent="${escapeHtml(r.name)}" aria-label="${escapeHtml(`${r.name}: ${words.counts}${words.tiers.length ? `. ${words.tiers.join(', ')}` : ''}`)}"><span class="sla-teamname" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>
+<span class="sla-teamnums" aria-hidden="true"><span data-n="assigned">${n(r.total)}<i>assigned</i></span><span data-n="done"${r.doneGuess ? ' data-guess="1"' : ''}><b>${r.doneGuess ? '<small>about </small>' : ''}${escapeHtml(String(r.done))}</b><i>done</i></span><span data-n="back">${n(r.back)}<i>sent back</i></span></span>
+${words.tiers.length ? `<span class="sla-teamtiers" aria-hidden="true">${words.tiers.map((t) => `<span>${escapeHtml(t)}</span>`).join('')}</span>` : ''}</div>`;
+}).join('')}
 </div>`
 : '<span class="sla-small">Nothing assigned by this tool today, and the queues have not been read.</span>';
 return `<div id="_slaTeamToday" class="sla-card">
-<span class="sla-small">Assigned and Sent back count only leads this tool assigned. Done is counted from each agent's queue when Queue is read (its last 10 rows), so it can run low. "about" is a best guess instead: leads that left the list while theirs.</span>
+<span class="sla-small">Assigned: leads this tool gave them today. Done: from their queue when Queue was last read ("about" is a guess, from their leads that left the list). Sent back: taken off them again, as Clear Queue does.</span>
 ${body}
 </div>`;
 }
@@ -3485,18 +3507,23 @@ const a = JSON.stringify(actual); const e = JSON.stringify(expected);
 if (a !== e) failures.push(`${label}: expected ${e}, got ${a}`);
 };
 const entry = (agent, tier) => ({ time: new Date().toISOString(), agent, ...(tier ? { tier } : {}) });
+const teamWords = (rows, name) => { const r = rows.find((x) => x.name === name); return r ? teamRowWords(r) : null; };
 const log = [
 ...[1, 1, 2, 2, 2, 3, 3, 3, 4].map((t) => entry('Agent Alpha', t)),
 ...[1, 2, 2, 3, 3, 3, 4, 4].map((t) => entry('agent  bravo', t)), entry('Agent Bravo'),
 ...[2, 2, 3, 4, 4].map((t) => entry('Agent Charlie', t))
 ];
 const tally = fairShareTally(log);
-const team = (name) => teamTodayRows(['Agent Alpha', 'Agent Bravo', 'Agent Charlie', 'Agent Delta'], tally, { agents: { 'agent alpha': { name: 'Agent Alpha', ids: ['a', 'b', 'c'] }, 'agent zulu': { name: 'Agent Zulu', ids: ['z'] } } }).find((r) => r.name === name);
-check('total and tiers per agent, done from the queue', team('Agent Alpha'), { name: 'Agent Alpha', assigned: '9 (2 / 3 / 3 / 1)', done: '3', back: '0' });
-check('names are matched however they are spaced or cased, a Pending lead counts in the total only, and done is a guess where the queue was not read', team('Agent Bravo'), { name: 'Agent Bravo', assigned: '9 (1 / 2 / 3 / 2) + 1 no tier', done: 'about 0', back: '0' });
-check('an agent with nothing', team('Agent Delta'), { name: 'Agent Delta', assigned: '0', done: 'about 0', back: '0' });
-check('an agent only the queue knows still has a row', team('Agent Zulu'), { name: 'Agent Zulu', assigned: '0', done: '1', back: '0' });
-check('only Pending leads: no tiers', teamTodayRows([], fairShareTally([entry('Agent Echo'), entry('Agent Echo')]), null)[0].assigned, '2');
+const team = (name) => teamWords(teamTodayRows(['Agent Alpha', 'Agent Bravo', 'Agent Charlie', 'Agent Delta'], tally, { agents: { 'agent alpha': { name: 'Agent Alpha', ids: ['a', 'b', 'c'] }, 'agent zulu': { name: 'Agent Zulu', ids: ['z'] } } }), name);
+check('total and tiers per agent, done from the queue', team('Agent Alpha'), { counts: '9 assigned, 3 done, 0 sent back', tiers: ['Tier 1: 2', 'Tier 2: 3', 'Tier 3: 3', 'Tier 4: 1'] });
+check('names are matched however they are spaced or cased, a Pending lead is named as one, and done is a guess where the queue was not read', team('Agent Bravo'), { counts: '9 assigned, about 0 done, 0 sent back', tiers: ['Tier 1: 1', 'Tier 2: 2', 'Tier 3: 3', 'Tier 4: 2', 'Pending: 1'] });
+check('an agent with nothing', team('Agent Delta'), { counts: '0 assigned, about 0 done, 0 sent back', tiers: [] });
+check('an agent only the queue knows still has a row', team('Agent Zulu'), { counts: '0 assigned, 1 done, 0 sent back', tiers: [] });
+check('only Pending leads', teamWords(teamTodayRows([], fairShareTally([entry('Agent Echo'), entry('Agent Echo')]), null), 'Agent Echo'), { counts: '2 assigned, about 0 done, 0 sent back', tiers: ['Pending: 2'] });
+// Queue by Agent writes each name with a letter after it: one row each.
+const lettered = teamTodayRows(['Agent Alpha', 'Agent Bravo'], tally, { agents: { 'agent alpha p': { name: 'Agent Alpha P', ids: ['a', 'b'] }, 'agent bravo p': { name: 'Agent Bravo P', ids: [] }, 'agent zulu p': { name: 'Agent Zulu P', ids: ['z'] } } });
+check('a queue name with a letter after it is the same agent, not a second row', lettered.map((r) => r.name).join(), 'Agent Alpha,Agent Bravo,Agent Charlie,Agent Zulu P');
+check('and their done count comes from that queue entry', [teamWords(lettered, 'Agent Alpha').counts, teamWords(lettered, 'Agent Bravo').counts], ['9 assigned, 2 done, 0 sent back', '9 assigned, 0 done, 0 sent back']);
 const merged = mergeQueueDone({ savedAt: 'then', agents: { 'agent alpha': { name: 'Agent Alpha', ids: ['a'] } } }, [{ agentName: 'Agent  Alpha', doneIds: ['a', 'b', ''] }, { agentName: 'Agent Bravo', doneIds: [] }], 'now');
 check('a done row read twice counts once, a row with no contact is not counted, and an agent with none done still has an entry', [merged.savedAt, merged.agents['agent alpha'].ids, merged.agents['agent bravo'].ids], ['then', ['a', 'b'], []]);
 check('the fingerprint is the same however the contact is written, and empty for none', [queueItemId('Pat@Example.com ', '07700 900123') === queueItemId('pat@example.com', '+447700900123'), queueItemId('', ''), queueItemId('pat@example.com', '') !== queueItemId('sam@example.com', '')], [true, '', true]);
@@ -3523,7 +3550,7 @@ check('sent back stays sent back, even once the lead has gone', reconcileAssignm
 check('assigned again by this tool: the earlier one was sent back', reconcileAssignments([held('a', 'Agent Alpha'), held('a', 'Agent Bravo')], 'sla', [row('a', 'Agent Bravo')]).map((e) => e.state || 'open'), ['back', 'open']);
 check('two rows with one key are left alone', reconcileAssignments([held('a', 'Agent Alpha')], 'sla', [row('a', null), row('a', 'Agent Alpha')])[0].state, undefined);
 check('a Pending scan only follows Pending assignments', reconcileAssignments(before, 'pending', [row('q', null)]).map((e) => e.state || 'open'), ['open', 'open', 'open', 'open', 'open', 'gone', 'open']);
-check('the numbers', teamTodayRows([], fairShareTally(after), null)[0], { name: 'Agent Alpha', assigned: '4 (0 / 3 / 0 / 0) + 1 no tier', done: 'about 1', back: '1' });
+check('the numbers', teamRowWords(teamTodayRows([], fairShareTally(after), null)[0]), { counts: '4 assigned, about 1 done, 1 sent back', tiers: ['Tier 2: 3', 'Pending: 1'] });
 check('a lead sent back is not counted as theirs when comparing', fairShareGapText(['Agent Alpha', 'Agent Bravo'], fairShareTally([...[1, 2, 3, 4].map((n) => held('k' + n, 'Agent Alpha')), ...[5, 6, 7, 8].map((n) => held('k' + n, 'Agent Bravo', { state: 'back' }))])), 'Agent Bravo has 4 fewer than the others today.');
 if (failures.length > 0) {
 reportSelfTestFailure('SLA Manager fair-share self-test FAILED:\n' + failures.join('\n'));
@@ -3685,12 +3712,16 @@ ${P} .sla-agsum .sla-sec { gap: 3px; }
 ${P} .sla-agents { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; max-height: 150px; overflow-y: auto; padding: 1px; }
 ${P} .sla-agents label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
 ${P} .sla-agents b { margin-left: auto; color: var(--wb-muted); font-weight: 600; }
-${P} .sla-team { display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
-${P} .sla-team > div { display: flex; flex-wrap: wrap; gap: 1px 12px; align-items: baseline; }
-${P} .sla-team > div:first-child { display: none; }
-${P} .sla-team span:first-child { flex: 1 0 100%; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-${P} .sla-team span + span { color: var(--wb-muted); }
-${P} .sla-team span + span::before { content: attr(data-label) " "; }
+${P} .sla-team { display: flex; flex-direction: column; gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+${P} .sla-team > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+${P} .sla-team .sla-teamname { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+${P} .sla-team .sla-teamnums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 8px; max-width: 260px; }
+${P} .sla-team .sla-teamnums > span { display: flex; flex-direction: column; min-width: 0; }
+${P} .sla-team .sla-teamnums b { color: var(--wb-text); font-size: 14px; font-weight: 600; line-height: 1.2; }
+${P} .sla-team .sla-teamnums small { color: var(--wb-muted); font-size: 11px; font-weight: 400; }
+${P} .sla-team .sla-teamnums i { font-style: normal; font-size: 11px; color: var(--wb-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+${P} .sla-team .sla-teamtiers { display: flex; flex-wrap: wrap; gap: 0 10px; color: var(--wb-muted); font-size: 11px; }
+${P} .sla-team .sla-teamtiers span { white-space: nowrap; }
 ${P} .sla-bk { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-items: center; font-size: 12.5px; padding-top: 8px; border-top: 1px solid var(--wb-border); }
 ${P} .sla-bkmeta, ${P} .sla-bknote { grid-column: 1 / 3; font-size: 11.5px; color: var(--wb-muted); }
 ${P} .sla-bkmeta { display: flex; flex-wrap: wrap; gap: 1px 10px; }

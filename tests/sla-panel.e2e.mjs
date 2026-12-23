@@ -76,7 +76,7 @@ window.openModal=(i)=>{const l=LEADS[i];window.OPENED[i]=(window.OPENED[i]||0)+1
   m.querySelector('.close').onclick=close;};
  m.innerHTML='<button class="close">x</button>';m.querySelector('.close').onclick=close;
  document.body.appendChild(m); if(window.MODAL_FILL_DELAY) setTimeout(fill,window.MODAL_FILL_DELAY); else fill();};
-function renderQueue(){document.getElementById('view').innerHTML='<div title="Filter by Module"><span class="ng-binding">Customer Hub</span></div><button ng-click="ClearQueues()" onclick="window.CLEARED=(window.CLEARED||0)+1;if(!window.CLEAR_DOES_NOTHING)LEADS.forEach(l=>l[8]=null)">Clear Queues</button><ul>'+AGENTS.map((a,i)=>'<li ng-repeat="agent in fullqueue | filter: filterMessages"><div class="queueitem panel-heading"><div style="font-weight:bold">'+a.DisplayText+'</div></div><ul class="list-group">'+(i===0?'<li class="queueitem list-group-item"><span title="Fay Fields | fay@example.com | 07700900004">Fay</span></li>':'')+((window.QUEUE_DONE||{})[i]||[]).map(d=>'<li class="queueitem list-group-item" style="background-color: rgb(244, 244, 244);"><span title="'+d+'">done</span></li>').join('')+'</ul></li>').join('')+'</ul>';}
+function renderQueue(){document.getElementById('view').innerHTML='<div title="Filter by Module"><span class="ng-binding">Customer Hub</span></div><button ng-click="ClearQueues()" onclick="window.CLEARED=(window.CLEARED||0)+1;if(!window.CLEAR_DOES_NOTHING)LEADS.forEach(l=>l[8]=null)">Clear Queues</button><ul>'+AGENTS.map((a,i)=>'<li ng-repeat="agent in fullqueue | filter: filterMessages"><div class="queueitem panel-heading"><div style="font-weight:bold">'+a.DisplayText+(window.QUEUE_SUFFIX||'')+'</div></div><ul class="list-group">'+(i===0?'<li class="queueitem list-group-item"><span title="Fay Fields | fay@example.com | 07700900004">Fay</span></li>':'')+((window.QUEUE_DONE||{})[i]||[]).map(d=>'<li class="queueitem list-group-item" style="background-color: rgb(244, 244, 244);"><span title="'+d+'">done</span></li>').join('')+'</ul></li>').join('')+'</ul>';}
 // The Pending Customers page: its count, then every column as plain text.
 // PENDING_DELAY is how long the page takes to show.
 window.PENDING=[];
@@ -771,19 +771,26 @@ async function fairShare() {
     // Past one shift: never counted.
     entry('Agent Charlie', 1, { time: new Date(Date.now() - 13 * 3600000).toISOString() })
   ];
-  const t = await open(() => { window.QUEUE_DONE = { 0: ['Pat Example | pat@example.com | 07700900021'], 1: ['Kim Example | kim@example.com | 07700900022', 'Lee Example | lee@example.com | 07700900023'] }; }, { _slaAssignmentLog: log, _slaAssignSettings: { agentsOpen: true } });
+  // The real Queue by Agent writes each name with a letter after it.
+  const t = await open(() => { window.QUEUE_SUFFIX = ' P'; window.QUEUE_DONE = { 0: ['Pat Example | pat@example.com | 07700900021'], 1: ['Kim Example | kim@example.com | 07700900022', 'Lee Example | lee@example.com | 07700900023'] }; }, { _slaAssignmentLog: log, _slaAssignSettings: { agentsOpen: true } });
   await openPanel(t.page);
-  const team = () => t.page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#_slaTeamToday [data-agent]')).map((row) => [row.dataset.agent, Array.from(row.querySelectorAll('span')).slice(1).map((el) => el.textContent.trim()).join(' | ')])));
+  // Per agent: assigned | done | sent back | tiers, as the row words them.
+  const team = () => t.page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#_slaTeamToday [data-agent]')).map((row) => {
+    const n = (name) => ((row.querySelector(`[data-n="${name}"] b`) || {}).textContent || '').trim();
+    return [row.dataset.agent, [n('assigned'), n('done'), n('back'), Array.from(row.querySelectorAll('.sla-teamtiers span')).map((x) => x.textContent).join(', ')].join(' | ')];
+  })));
   const fairLine = () => t.page.evaluate(() => { const el = document.getElementById('_slaFairLine'); return el.hidden ? '' : el.textContent; });
   const list = await t.page.evaluate(() => ({ labels: Array.from(document.querySelectorAll('#assignAgentList label')).map((l) => l.textContent.replace(/\s+/g, ' ').trim()), extras: document.querySelectorAll('#assignAgentList .sla-share, #assignAgentList .sla-sharenote').length, team: !!document.getElementById('_slaTeamToday') }));
   check('the agents list is name, status and count only', list.labels.join('|') === 'Agent Alpha1|Agent Bravo0|Agent Charlie0' && list.extras === 0 && !list.team, list);
   await shot(t.page, 'agents-list-as-before.png');
   await t.page.click('#_slaTodaySummary .sla-chip:has-text("Team")');
   let s = await team();
-  check('Team on the Today row opens one row per agent: assigned by tier, done, sent back', s['Agent Alpha'] === '9 (2 / 3 / 3 / 1) | 1 | 0' && s['Agent Charlie'] === '5 (0 / 2 / 1 / 2) | 0 | 0', s);
-  check('a lead with no tier (Pending) counts in the total only', s['Agent Bravo'] === '9 (1 / 2 / 3 / 2) + 1 no tier | 2 | 0', s);
-  check('done is counted from the queue, and is "about" only where the queue shows no such agent', s['Agent Delta'] === '2 (0 / 2 / 0 / 0) | about 1 | 0', s);
-  check('the best guess label is there once, at the top', await t.page.evaluate(() => { const view = document.getElementById('_slaTeamToday'); const notes = view.querySelectorAll('.sla-small'); return notes.length === 1 && /best guess/.test(notes[0].textContent) && view.firstElementChild === notes[0] && !Array.from(view.querySelectorAll('[data-agent]')).some((row) => /guess/.test(row.textContent)); }));
+  check('Team on the Today row opens one row per agent, though the queue writes each name with a letter after it', Object.keys(s).join() === 'Agent Alpha,Agent Bravo,Agent Charlie,Agent Delta', Object.keys(s));
+  check('each row: assigned, done, sent back, then the tiers in words', s['Agent Alpha'] === '9 | 1 | 0 | Tier 1: 2, Tier 2: 3, Tier 3: 3, Tier 4: 1' && s['Agent Charlie'] === '5 | 0 | 0 | Tier 2: 2, Tier 3: 1, Tier 4: 2', s);
+  check('a lead with no tier is named as Pending', s['Agent Bravo'] === '9 | 2 | 0 | Tier 1: 1, Tier 2: 2, Tier 3: 3, Tier 4: 2, Pending: 1', s);
+  check('done is counted from the queue, and is "about" only where the queue shows no such agent', s['Agent Delta'] === '2 | about 1 | 0 | Tier 2: 2', s);
+  check('each count has its label under it, and a screen reader hears the row as words', await t.page.evaluate(() => { const row = document.querySelector('#_slaTeamToday [data-agent="Agent Alpha"]'); return row.querySelector('.sla-teamnums').innerText.replace(/\s+/g, ' ').trim() + ' / ' + row.getAttribute('aria-label'); }) === '9 assigned 1 done 0 sent back / Agent Alpha: 9 assigned, 1 done, 0 sent back. Tier 1: 2, Tier 2: 3, Tier 3: 3, Tier 4: 1');
+  check('the note on what the counts mean is there once, at the top', await t.page.evaluate(() => { const view = document.getElementById('_slaTeamToday'); const notes = view.querySelectorAll('.sla-small'); return notes.length === 1 && /a guess/.test(notes[0].textContent) && view.firstElementChild === notes[0] && !Array.from(view.querySelectorAll('[data-agent]')).some((row) => /guess/.test(row.textContent)); }));
   check('no customer detail is kept for the done count', await t.page.evaluate(() => !/example\.com|07700|Example/.test(localStorage.getItem('_slaQueueDone'))), await t.page.evaluate(() => localStorage.getItem('_slaQueueDone')));
   await shot(t.page, 'team-today.png');
   check('the quiet line under Assign names who is behind', (await fairLine()) === 'Agent Charlie has 4 fewer than the others today.', await fairLine());

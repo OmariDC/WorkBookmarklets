@@ -874,19 +874,19 @@ async function ownerHelpers() {
     wrap.querySelector('#editCust').addEventListener('click', () => { modal.style.display = 'block'; log.push('opened'); });
     wrap.querySelector('#autoSave').addEventListener('click', () => { modal.style.display = 'none'; log.push('saved ' + wrap.querySelector('[ng-model="customer.Mobile1"]').value); });
     wrap.querySelector('#autoCancel').addEventListener('click', () => { modal.style.display = 'none'; log.push('cancelled'); });
-    Object.assign(held, { mobile: '07700900123', mobileLead: 'lead-x', name: 'Jo Example', nameLead: 'lead-x' });
+    Object.assign(held, { mobile: '07700900123', mobileLead: 'lead-x', mobileAt: Date.now(), name: 'Jo Example', nameLead: 'lead-x' });
     const first = await KonnectNotes.autoReaddMobile('lead-x');
-    const after = { mobile: held.mobile, name: held.name };
-    Object.assign(held, { mobile: '07700900123', mobileLead: 'lead-x' });
+    const after = { mobile: held.mobile, name: held.name, saved: !!held.mobileSavedAt };
+    Object.assign(held, { mobile: '07700900123', mobileLead: 'lead-x', mobileAt: Date.now() });
     const second = await KonnectNotes.autoReaddMobile('lead-x');
     const stillHeld = held.mobile;
     const other = await KonnectNotes.autoReaddMobile('lead-y');
-    Object.assign(held, { mobile: '', mobileLead: '', name: '', nameLead: '' });
+    Object.assign(held, { mobile: '', mobileLead: '', mobileAt: 0, mobileSavedAt: 0, name: '', nameLead: '' });
     wrap.remove();
     return { first, after, second, stillHeld, other, log };
   });
-  check('inbound mobile: a blank Mobile box is refilled and saved, a filled one is left, and another lead is not touched',
-    JSON.stringify(auto) === JSON.stringify({ first: 'added', after: { mobile: '', name: 'Jo Example' }, second: 'there', stillHeld: '07700900123', other: '', log: ['opened', 'saved 07700900123', 'opened', 'cancelled'] }), auto);
+  check('inbound mobile: a blank Mobile box is refilled and saved and the number is still held, a filled one is left, and another lead is not touched',
+    JSON.stringify(auto) === JSON.stringify({ first: 'added', after: { mobile: '07700900123', name: 'Jo Example', saved: true }, second: 'there', stillHeld: '07700900123', other: '', log: ['opened', 'saved 07700900123', 'opened', 'cancelled'] }), auto);
   check('name: read from the Name row, the lead, the customer, the call or a box, and never from the agent',
     JSON.stringify(names) === JSON.stringify({ row: 'Jo Example', lead: 'Jo Example', parts: 'Mrs Jo Example', customer: 'Jo Example', agentOnly: '', scope: 'Jo Example', call: 'Jo Example', box: 'Jo Example' }), names);
   check('the owner example row', await page.evaluate(() => KonnectNotes.buildSheetRow({ dealer: 'Stellantis &You Preston', name: 'Jo Example', year: 2026, month: 11, day: 14,
@@ -1445,6 +1445,158 @@ async function ownerHelpers() {
 }
 
 // A customer whose part exchange sits on its own PX valuation lead.
+// The mobile from an inbound call: held for that customer, put back each
+// time Konnect drops it, and never lost to another lead, the next call or
+// a restart.
+async function inboundMobile() {
+  console.log('\ninbound mobile: held for the customer and put back');
+  // Konnect's customer record on the call, the lead in view, and Edit
+  // Customer Details. saveUpdates: whether Save refreshes the record.
+  const setup = `(() => {
+    window.mockCustomer = { ID: 501, FullName: 'Jo Example', Mobile1: '07700900123', Mobile2: '' };
+    window.mockLead = { ID: 9001 };
+    window.saveUpdates = true;
+    window.mobileLog = [];
+    window.angular = { element: (node) => ({
+      scope: () => {
+        const call = { Call: { Customer: window.mockCustomer } };
+        return node && node.closest && node.closest('#paneA') ? { $parent: call, theActivity: window.mockLead } : call;
+      },
+      controller: () => null
+    }) };
+    const wrap = document.createElement('div');
+    wrap.innerHTML = '<a ng-click="showCustomerModal($event)" id="editCust">Edit Customer Details...</a>' +
+      '<div class="modal" id="custModal" style="display:none"><input ng-model="customer.FullName" value="Jo Example"><input ng-model="customer.Mobile1"><input ng-model="customer.Mobile2">' +
+      '<button ng-click="ok()" id="custSave">Save</button><button ng-click="cancel()" id="custCancel">Cancel</button></div>';
+    document.body.appendChild(wrap);
+    const modal = wrap.querySelector('#custModal');
+    const box = wrap.querySelector('[ng-model="customer.Mobile1"]');
+    wrap.querySelector('#editCust').addEventListener('click', () => { box.value = window.mockCustomer.Mobile1 || ''; modal.style.display = 'block'; window.mobileLog.push('opened'); });
+    wrap.querySelector('#custSave').addEventListener('click', () => { modal.style.display = 'none'; window.mobileLog.push('saved ' + box.value); if (window.saveUpdates) window.mockCustomer.Mobile1 = box.value; });
+    wrap.querySelector('#custCancel').addEventListener('click', () => { modal.style.display = 'none'; window.mobileLog.push('cancelled'); });
+  })()`;
+  const typeCall = (page, mobile) => page.evaluate((m) => { const h = KonnectNotes.inboundHeld; h.pending = true; h.customer.mobile = m; }, mobile);
+  const held = (page) => page.evaluate(() => { const h = KonnectNotes.inboundHeld; return { mobile: h.mobile, lead: h.mobileLead, mark: h.mobileMark, saved: !!h.mobileSavedAt, typed: h.customer.mobile, log: window.mobileLog.slice(), stored: sessionStorage.getItem('konnectNotes:inboundMobile:v1') }; });
+  const until = async (page, test, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (await page.evaluate(test)) return true; await sleep(150); } return false; };
+  const openBuilder = async (page) => {
+    await page.click('#callA');
+    await page.keyboard.press('Alt+b');
+    await page.waitForFunction(() => window.KonnectBookingEngine && document.querySelector('.kn-bk-actions'), null, { timeout: 5000 });
+  };
+
+  // Pure parts.
+  const pure = await page0();
+  async function page0() {
+    const page = await fresh({ owner: true });
+    const out = await page.evaluate(() => {
+      const same = KonnectNotes.sameCustomer;
+      return [same({ id: '1', who: 'a' }, { id: '1', who: 'b' }), same({ id: '1', who: 'a' }, { id: '2', who: 'a' }), same({ id: '', who: 'a' }, { id: '2', who: 'a' }),
+        same({ id: '', who: 'a' }, { id: '', who: 'b' }), same({ id: '', who: '' }, { id: '3', who: 'c' }), same(null, { id: '1', who: 'a' }),
+        KonnectNotes.spacedMobile('07700900123'), KonnectNotes.spacedMobile('+447700900123')].join();
+    });
+    await page.context().close();
+    return out;
+  }
+  check('mobile: same customer by Konnect\'s ID where both have one, else by the top of the page; the number written the usual way', pure === 'same,other,same,other,unknown,unknown,07700 900123,+447700900123', pure);
+
+  let page = await fresh({ owner: true, before: setup });
+  // The call's lead shows with the builder shut: the typed mobile is held.
+  await typeCall(page, '07700 900123');
+  await until(page, () => !!KonnectNotes.inboundHeld.mobile, 5000);
+  let h = await held(page);
+  check('mobile: held as the call\'s lead shows, with the builder shut, for that lead and customer', h.mobile === '07700900123' && h.lead === 'lead-9001' && h.mark.id === '501' && !!h.mark.who && !/Jo|Example/.test(JSON.stringify(h.mark)), h);
+  check('mobile: kept in this tab\'s session only, never in localStorage', !!h.stored && JSON.parse(h.stored).mobile === '07700900123' && await page.evaluate(() => !Object.values(localStorage).some((v) => /900123/.test(v))), h.stored);
+  await sleep(3500);
+  h = await held(page);
+  check('mobile: still on the customer, so Edit Customer Details is not opened', h.log.length === 0 && await page.evaluate(() => KonnectNotes.inboundHeld.mobileChecked), h);
+
+  // Konnect drops it later: put back once, and a record slow to update does not make it loop.
+  await page.evaluate(() => { window.saveUpdates = false; window.mockCustomer.Mobile1 = ''; });
+  await until(page, () => window.mobileLog.length >= 2, 8000);
+  await sleep(5000);
+  h = await held(page);
+  check('mobile: dropped after the first check, it is put back without being asked', h.log.join() === 'opened,saved 07700900123' && h.saved, h);
+  check('mobile: and still held afterwards, in case Konnect drops it again', h.mobile === '07700900123', h);
+  await page.evaluate(() => { window.saveUpdates = true; window.mockCustomer.Mobile1 = '07700900123'; });
+  await sleep(2500);
+  await page.evaluate(() => { window.mockCustomer.Mobile1 = ''; });
+  await until(page, () => window.mobileLog.length >= 4, 8000);
+  h = await held(page);
+  check('mobile: dropped a second time, put back a second time', h.log.join() === 'opened,saved 07700900123,opened,saved 07700900123', h.log);
+
+  // A window open on the page: the check waits for it rather than being skipped.
+  await page.evaluate(() => {
+    KonnectNotes.inboundHeld.mobileTries = 0;
+    const other = document.createElement('div');
+    other.className = 'modal';
+    other.id = 'otherModal';
+    other.textContent = 'Another window';
+    document.body.appendChild(other);
+    window.mockCustomer.Mobile1 = '';
+  });
+  await sleep(4500);
+  const waited = (await held(page)).log.length;
+  await page.evaluate(() => document.getElementById('otherModal').remove());
+  await until(page, () => window.mobileLog.length >= 6, 8000);
+  check('mobile: while another window is open it waits, then puts it back once it closes', waited === 4 && (await held(page)).log.length === 6, [waited, (await held(page)).log]);
+
+  // Another lead of the same customer keeps it, with the card in the builder.
+  await page.evaluate(() => { window.mockLead = { ID: 9002 }; });
+  await sleep(2500);
+  await openBuilder(page);
+  h = await held(page);
+  const card = await page.evaluate(() => document.querySelector('.kn-bk-notice')?.textContent || '');
+  check('mobile: another lead of the same customer keeps it, and the builder shows it to copy', h.mobile === '07700900123' && /Mobile from the inbound call: 07700 900123 \(put back at \d\d:\d\d\)/.test(card) && /Copy/.test(card), [h, card]);
+  await page.click('.kn-bk-notice button:has-text("Copy")');
+  await sleep(200);
+  check('mobile: Copy puts the number on the clipboard', await page.evaluate(() => window.copied.includes('07700900123')));
+  await page.evaluate(() => KonnectNotes.closePalette());
+
+  // Told with the number once it cannot be put back, and the number is not
+  // written to the activity log that Report a problem sends.
+  await page.evaluate(() => { KonnectNotes.inboundHeld.mobileTries = 3; window.mockLead = { ID: 9001 }; window.mockCustomer.Mobile1 = '07700900123'; });
+  await sleep(2500);
+  await page.evaluate(() => { window.mockCustomer.Mobile1 = ''; });
+  await until(page, () => /may not be on the customer/.test(Array.from(document.querySelectorAll('.kn-toast')).map((t) => t.textContent).join(' ')), 8000);
+  const warn = await page.evaluate(() => Array.from(document.querySelectorAll('.kn-toast')).map((t) => t.textContent).join(' | '));
+  check('mobile: after a few tries it says so with the number and a Copy button', /07700 900123 may not be on the customer/.test(warn) && /Copy number/.test(warn), warn);
+
+  // The next call's mobile takes over as its lead shows; the typed one is not wiped.
+  await page.evaluate(() => { window.mockCustomer = { ID: 777, FullName: 'Sam Sample', Mobile1: '07700900456' }; document.querySelector('#custName').textContent = 'Sam Sample'; document.querySelector('#custEmail').textContent = 'sam@example.com'; });
+  await typeCall(page, '07700 900456');
+  await page.evaluate(() => { window.mockLead = { ID: 9100 }; });
+  await until(page, () => KonnectNotes.inboundHeld.mobile === '07700900456', 6000);
+  h = await held(page);
+  check('mobile: a call straight after another holds the new number for its lead, nothing wiped', h.mobile === '07700900456' && h.lead === 'lead-9100' && h.typed === '07700 900456' && h.mark.id === '777', h);
+
+  // Moving to someone else lets it go, from memory and from the session.
+  await page.evaluate(() => { const h = KonnectNotes.inboundHeld; h.pending = false; h.customer.mobile = ''; window.mockCustomer = { ID: 888, FullName: 'Pat Example', Mobile1: '07700900789' }; window.mockLead = { ID: 9200 }; document.querySelector('#custName').textContent = 'Pat Example'; });
+  await until(page, () => !KonnectNotes.inboundHeld.mobile, 6000);
+  h = await held(page);
+  check('mobile: the next customer lets it go, and the session copy goes with it', !h.mobile && !h.stored, h);
+  const lines = await page.evaluate(() => KonnectNotes.activityLines());
+  check('the activity log Report a problem sends has the mobile messages but not the number', lines.some((l) => /added back and saved/.test(l)) && lines.some((l) => /may not be on the customer/.test(l)) && !lines.some((l) => /900123|900456|\d{5} ?\d{6}/.test(l)), lines);
+  check('no page errors in the mobile watch', page.errors.length === 0, page.errors);
+  await page.context().close();
+
+  // A restart, or a reload of the page mid call, keeps it.
+  page = await fresh({ owner: true, before: setup });
+  await typeCall(page, '07700 900123');
+  await until(page, () => !!KonnectNotes.inboundHeld.mobile, 5000);
+  await page.reload();
+  await page.evaluate(setup);
+  await page.evaluate((b) => { window.KonnectNotesBaseUrl = b; window.KonnectNotesOwner = true; }, base);
+  await page.addScriptTag({ url: `${base}Konnect-Notes.js` });
+  await page.waitForFunction(() => window.KonnectNotes && window.KonnectNotes.state.config, null, { timeout: 5000 });
+  h = await held(page);
+  check('mobile: a reload of the page keeps it, for the same lead', h.mobile === '07700900123' && h.lead === 'lead-9001', h);
+  await page.evaluate(() => { const s = JSON.parse(sessionStorage.getItem('konnectNotes:inboundMobile:v1')); s.at = Date.now() - 4 * 3600000; sessionStorage.setItem('konnectNotes:inboundMobile:v1', JSON.stringify(s)); KonnectNotes.inboundHeld.mobile = ''; KonnectNotes.restoreHeldMobile(); });
+  h = await held(page);
+  check('mobile: one held longer than the inbound age is not brought back, and is wiped', !h.mobile && !h.stored, h);
+  check('no page errors after the reload', page.errors.length === 0, page.errors);
+  await page.context().close();
+}
+
 async function pxOnAnotherLead() {
   console.log('\nPart exchange on another lead');
   const pxLead = (extra = {}) => ({ id: 77000001, campaign: 'Leapmotor - P/X Valuation - New', request: 'PX Valuation - New', created: '2026-11-12T21:30:00',
@@ -1749,6 +1901,7 @@ try {
   await pureBuilders();
   await otherStaff();
   await ownerHelpers();
+  await inboundMobile();
   await pxOnAnotherLead();
   await emailOnlyOutcome();
 } catch (e) {

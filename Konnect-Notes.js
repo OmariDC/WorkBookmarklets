@@ -1809,7 +1809,12 @@
   function draftForLead() {
     const key = leadKey();
     if (state.booking && state.booking.key === key) return state.booking;
-    if (inbound.mobileLead && key !== inbound.mobileLead && key !== INBOUND_KEY) forgetInboundCustomer();
+    // A new call's mobile takes over first. Then another lead of the same
+    // customer keeps the held mobile, and the next customer lets it go.
+    if (key !== INBOUND_KEY) {
+      holdInboundMobile(key);
+      if (heldMobileHere(key) === 'other') letGoOfHeldMobile();
+    }
     const adopted = adoptInboundDraft(key);
     if (adopted) {
       state.booking = adopted;
@@ -4733,8 +4738,10 @@
      Customer step that can search Konnect and fill the New Customer form.
      When the new lead's Call Notes box appears, the booking moves onto that
      lead. Customer details are only held in memory, never in localStorage:
-     everything except the mobile is dropped at the handover, and the mobile
-     is kept so it can be added back if Konnect loses it on Save. */
+     everything except the mobile is dropped at the handover. The mobile is
+     held for that customer so it can be added back if Konnect loses it, and
+     is also kept in this tab's session storage (no longer than a shift's
+     inbound age) so a restart or a page reload mid call does not lose it. */
 
   const INBOUND_KEY = 'inbound';
   const INBOUND_LAUNCHER_ID = 'kn-inbound-launcher';
@@ -4758,6 +4765,16 @@
     pending: false,
     mobile: '',
     mobileLead: '',
+    // Who the held mobile belongs to ({id, who}, see customerMark), when it
+    // was held, and how the watch on it stands.
+    mobileMark: null,
+    mobileAt: 0,
+    mobileChecked: false,
+    mobileSeen: '',
+    mobileTries: 0,
+    mobileTriedAt: 0,
+    mobileWarned: false,
+    mobileSavedAt: 0,
     brand: '',
     dealer: '',
     callAt: 0,
@@ -5348,13 +5365,11 @@
     }
   }
 
-  /* After the lead is created Konnect can lose the mobile. This opens Edit
-     Customer Details, puts it back in Mobile 1 and reselects the brand,
-     which resets every time the form opens. The agent presses Save. */
   /* Pure. Whether the customer still has a mobile, from Konnect's record
      of them (its Mobile fields) or the numbers listed on the page. "gone"
      needs proof: a record with every mobile blank, or a list without the
-     held number. Anything else is "unknown". */
+     held number. Anything else is "unknown". The record decides where there
+     is one, as a returning customer can ring from a number not on it. */
   function mobileStateFrom(held, record, listed) {
     const tail = (value) => String(value == null ? '' : value).replace(/\D/g, '').slice(-10);
     const want = tail(held);
@@ -5383,12 +5398,13 @@
   }
 
   /* Konnect drops the mobile on some inbound leads the moment the lead is
-     made. With the number still held, this looks for that and puts it back
-     without being asked. The number stays held until it is saved, so the
+     made, and can again later. With the number still held, this looks for
+     that and puts it back without being asked, only where mobileFixableHere
+     allows. The number stays held for that customer afterwards, so the
      Re-add mobile button is still there if anything goes wrong. */
   let mobileAutoRun = false;
   async function autoReaddMobile(key) {
-    if (mobileAutoRun || !inbound.mobile || (key && inbound.mobileLead !== key)) return '';
+    if (mobileAutoRun || !inbound.mobile || (key && !mobileFixableHere(key))) return '';
     mobileAutoRun = true;
     try {
       // Konnect can take a moment to drop it, so "there" is looked at twice.
@@ -5397,13 +5413,78 @@
         await new Promise((resolve) => setTimeout(resolve, 700));
         seen = inboundMobileState();
       }
-      if (seen === 'there') return 'there';
-      return await readdMobile({ auto: true, sure: seen === 'gone' });
+      const result = seen === 'there' ? 'there' : await readdMobile({ auto: true });
+      if (result) {
+        inbound.mobileChecked = true;
+        inbound.mobileSeen = inboundMobileState();
+        saveHeldMobile();
+      }
+      return result;
     } finally {
       mobileAutoRun = false;
     }
   }
 
+  /* Every two seconds while a mobile is held: holds a new call's mobile as
+     its lead shows, lets go on the next customer, and on the lead from the
+     call puts back a mobile Konnect has dropped. It waits out any open
+     window instead of skipping the check, tries a few times at most, and
+     reacts to a drop only once (when "there" turns "gone"), so a record
+     that is slow to update cannot make it loop. */
+  let mobileWatchTimer = null;
+  function watchInboundMobile() {
+    if (!ownerTools() || mobileAutoRun || inboundRun || !state.target) return;
+    if (!inbound.mobile && !(inbound.pending && realText(inbound.customer.mobile))) return;
+    const key = leadKey();
+    if (key === INBOUND_KEY) return;
+    holdInboundMobile(key);
+    if (!inbound.mobile) return;
+    if (!(Date.now() - inbound.mobileAt < INBOUND_MAX_AGE)) { letGoOfHeldMobile(); return; }
+    const here = heldMobileHere(key);
+    if (here === 'other') {
+      letGoOfHeldMobile();
+      if (state.open && state.view === 'booking') renderPalette();
+      return;
+    }
+    if (here === 'lead') {
+      // On its own lead the customer is certain, so the mark is brought up to date.
+      const now = customerMark();
+      const mark = { id: now.id || inbound.mobileMark?.id || '', who: now.who || inbound.mobileMark?.who || '' };
+      if (JSON.stringify(mark) !== JSON.stringify(inbound.mobileMark)) { inbound.mobileMark = mark; saveHeldMobile(); }
+    }
+    if (!mobileFixableHere(key) || Array.from(document.querySelectorAll('.modal')).some(isVisible)) return;
+    if (inbound.mobileChecked) {
+      const seen = inboundMobileState();
+      if (seen === 'unknown') return;
+      const before = inbound.mobileSeen;
+      inbound.mobileSeen = seen;
+      if (seen !== 'gone' || before === 'gone') return;
+      inbound.mobileChecked = false;
+      inbound.mobileTriedAt = 0;
+    }
+    if (Date.now() - inbound.mobileAt < 1500) return;
+    if (inbound.mobileTriedAt && Date.now() - inbound.mobileTriedAt < MOBILE_RETRY_MS) return;
+    checkHeldMobile(key);
+  }
+
+  async function checkHeldMobile(key) {
+    if (inbound.mobileTries >= MOBILE_AUTO_TRIES) {
+      if (!inbound.mobileWarned) {
+        inbound.mobileWarned = true;
+        mobileToast('may not be on the customer: Konnect dropped it or it could not be checked. Add it in Edit Customer Details, or use Re-add mobile in the booking builder.');
+      }
+      return;
+    }
+    inbound.mobileTries += 1;
+    inbound.mobileTriedAt = Date.now();
+    saveHeldMobile();
+    await autoReaddMobile(key);
+    if (state.open && state.view === 'booking') renderPalette();
+  }
+
+  /* Opens Edit Customer Details, puts the held mobile back in Mobile 1,
+     reselects the brand (which resets every time the form opens) and saves.
+     auto: a look the agent did not ask for, which leaves any mobile there alone. */
   async function readdMobile(options) {
     const auto = !!(options && options.auto);
     const mobile = inbound.mobile;
@@ -5418,8 +5499,10 @@
       edit.click();
       modal = await waitFor(visibleCustomerModal, 3000);
     }
+    // An automatic look that cannot be made is tried again later, and the
+    // agent is told with the number if it never can be.
     if (!modal) {
-      showToast(auto ? 'Could not check the mobile: Edit Customer Details did not open. Use Re-add mobile.' : 'Edit Customer Details did not open');
+      if (!auto) showToast('Edit Customer Details did not open');
       return '';
     }
     const filled = [];
@@ -5441,15 +5524,16 @@
     const saved = await saveCustomerModal(modal);
     if (saved) {
       showToast(`${auto ? 'Konnect had dropped the mobile: added back' : 'Mobile added back'} and saved${filled.length ? ` (${filled.join(', ')})` : ''}`);
-      // The typed name is kept for the booking sheet row.
-      const kept = { name: inbound.name, nameLead: inbound.nameLead };
-      forgetInboundCustomer();
-      Object.assign(inbound, kept);
+      // Still held, in case Konnect drops it again.
+      inbound.mobileSavedAt = Date.now();
+      inbound.mobileChecked = true;
+      inbound.mobileSeen = inboundMobileState();
+      saveHeldMobile();
       if (state.open && state.view === 'booking') renderPalette();
       return 'added';
     }
-    showToast(auto ? 'Konnect dropped the mobile and the form did not save. Check it and press Save, or use Re-add mobile.'
-      : 'Filled the form but it did not save. Check it and press Save.');
+    if (auto) mobileToast('was dropped by Konnect. It is in the form, which did not save: check it and press Save.');
+    else showToast('Filled the form but it did not save. Check it and press Save.');
     return '';
   }
 
@@ -5467,15 +5551,116 @@
     return Boolean(closed);
   }
 
-  function forgetInboundCustomer() {
+  /* keepStored: on a restart, where the session copy is what carries the
+     mobile over to the next copy of the tool. */
+  function forgetInboundCustomer(options) {
     inbound.customer = blankCustomer();
     inbound.matches = [];
-    inbound.name = '';
-    inbound.nameLead = '';
-    inbound.mobile = '';
-    inbound.mobileLead = '';
-    inbound.brand = '';
-    inbound.dealer = '';
+    letGoOfHeldMobile(options);
+  }
+
+  /* Lets go of the held mobile (and the name kept for its lead's sheet row)
+     but not of details being typed for a call still to come. */
+  function letGoOfHeldMobile(options) {
+    Object.assign(inbound, { name: '', nameLead: '', mobile: '', mobileLead: '', mobileMark: null, mobileAt: 0, mobileChecked: false, mobileSeen: '',
+      mobileTries: 0, mobileTriedAt: 0, mobileWarned: false, mobileSavedAt: 0, brand: '', dealer: '' });
+    if (!(options && options.keepStored)) saveHeldMobile();
+  }
+
+  const HELD_MOBILE_KEY = 'konnectNotes:inboundMobile:v1';
+  const MOBILE_AUTO_TRIES = 3;
+  const MOBILE_RETRY_MS = 20000;
+
+  function saveHeldMobile() {
+    try {
+      if (!inbound.mobile) { sessionStorage.removeItem(HELD_MOBILE_KEY); return; }
+      sessionStorage.setItem(HELD_MOBILE_KEY, JSON.stringify({ mobile: inbound.mobile, lead: inbound.mobileLead, mark: inbound.mobileMark,
+        at: inbound.mobileAt, brand: inbound.brand, dealer: inbound.dealer, checked: inbound.mobileChecked, savedAt: inbound.mobileSavedAt, tries: inbound.mobileTries }));
+    } catch (error) { /* storage blocked: it is still held in memory */ }
+  }
+
+  function restoreHeldMobile() {
+    try {
+      const held = JSON.parse(sessionStorage.getItem(HELD_MOBILE_KEY) || 'null');
+      if (!held || !held.mobile || !(Date.now() - Number(held.at) < INBOUND_MAX_AGE)) { sessionStorage.removeItem(HELD_MOBILE_KEY); return; }
+      Object.assign(inbound, { mobile: String(held.mobile), mobileLead: String(held.lead || ''), mobileMark: held.mark && typeof held.mark === 'object' ? held.mark : null,
+        mobileAt: Number(held.at), brand: String(held.brand || ''), dealer: String(held.dealer || ''), mobileChecked: !!held.checked,
+        mobileSavedAt: Number(held.savedAt) || 0, mobileTries: Number(held.tries) || 0 });
+    } catch (error) { /* nothing usable held */ }
+  }
+
+  /* Who the open customer is: Konnect's own ID for the customer on the call
+     where it gives one, and a fingerprint of the name and email at the top
+     (never the name itself, as the mark is kept in session storage). */
+  function customerMark() {
+    let id = '';
+    try {
+      const node = Array.from(document.querySelectorAll('select[ng-model="selected.CallOutcome"]')).find(isVisible) || callNotesBox();
+      for (let scope = node ? window.angular?.element(node).scope() : null, depth = 0; scope && depth < 30; scope = scope.$parent, depth += 1) {
+        if (Object.prototype.hasOwnProperty.call(scope, 'Call') && scope.Call && scope.Call.Customer) {
+          const record = scope.Call.Customer;
+          const value = [record.ID, record.CustomerID, record.Id, record.CustomerId].find((v) => v != null && v !== '' && v !== 0);
+          if (value != null) id = String(value);
+          break;
+        }
+      }
+    } catch (error) { /* not an Angular page */ }
+    const who = normaliseText(`${findTopName()} ${findTopEmail()}`).toLowerCase();
+    return { id, who: who ? shortHash(who) : '' };
+  }
+
+  /* Pure. Whether two marks are the same customer: 'same', 'other' or
+     'unknown'. Konnect's ID decides where both have one. */
+  function sameCustomer(a, b) {
+    if (!a || !b) return 'unknown';
+    if (a.id && b.id) return a.id === b.id ? 'same' : 'other';
+    if (a.who && b.who) return a.who === b.who ? 'same' : 'other';
+    return 'unknown';
+  }
+
+  /* Where the held mobile stands on the lead in view: 'none' (nothing
+     held), 'lead' (the lead made from the call), 'same' or 'other' (another
+     lead of that customer, or someone else) or 'unknown'. */
+  function heldMobileHere(key) {
+    if (!inbound.mobile) return 'none';
+    if (key && key === inbound.mobileLead) return 'lead';
+    return sameCustomer(inbound.mobileMark, customerMark());
+  }
+
+  /* Whether a dropped mobile may be put back here without asking: only on
+     the lead made from the call, or the same customer by Konnect's own ID. */
+  function mobileFixableHere(key) {
+    const here = heldMobileHere(key);
+    if (here === 'lead') return true;
+    const now = customerMark();
+    return here === 'same' && !!(inbound.mobileMark && inbound.mobileMark.id) && now.id === inbound.mobileMark.id;
+  }
+
+  /* The mobile typed for the inbound call is held from the moment the
+     call's lead shows, whether or not the booking moves with it. */
+  function holdInboundMobile(key) {
+    const typed = String(inbound.customer.mobile || '').replace(/\s+/g, '');
+    if (!inbound.pending || !typed || !key || key === INBOUND_KEY) return false;
+    if (inbound.mobile === typed && inbound.mobileLead) return false;
+    Object.assign(inbound, { mobile: typed, mobileLead: key, mobileMark: customerMark(), mobileAt: Date.now(), mobileChecked: false, mobileSeen: '',
+      mobileTries: 0, mobileTriedAt: 0, mobileWarned: false, mobileSavedAt: 0 });
+    if (inbound.customer.brand) inbound.brand = inbound.customer.brand;
+    if (inbound.customer.dealer) inbound.dealer = inbound.customer.dealer;
+    saveHeldMobile();
+    return true;
+  }
+
+  /* Pure. A UK mobile written the usual way, for the agent to read. */
+  function spacedMobile(mobile) {
+    const digits = String(mobile || '').replace(/\s+/g, '');
+    return /^07\d{9}$/.test(digits) ? `${digits.slice(0, 5)} ${digits.slice(5)}` : digits;
+  }
+
+  /* Says the number without writing it to the activity log, which goes
+     into Report a problem: the number is the toast's lead, which is not logged. */
+  function mobileToast(text) {
+    const number = spacedMobile(inbound.mobile);
+    showToast(text, number, number ? { label: 'Copy number', run: () => { try { navigator.clipboard.writeText(number.replace(/\s+/g, '')); } catch (error) { /* clipboard blocked */ } } } : null);
   }
 
   /* Moves the inbound booking onto the lead whose Call Notes just appeared. */
@@ -5488,15 +5673,15 @@
     if (existing && existing.inserted) return null;
     delete drafts[INBOUND_KEY];
     writeDrafts(drafts);
+    // The mobile is held for this customer and watched from here on, on a
+    // lead made by hand as much as on one the tool made.
+    holdInboundMobile(key);
     inbound.pending = false;
-    inbound.mobile = String(inbound.customer.mobile || '').replace(/\s+/g, '');
-    inbound.mobileLead = inbound.mobile ? key : '';
     inbound.brand = inbound.customer.brand;
     inbound.dealer = inbound.customer.dealer;
     inbound.name = realText(inbound.customer.name);
     inbound.nameLead = inbound.name ? key : '';
-    // A lead made by hand gets the same check, once the page has settled.
-    if (inbound.mobile) setTimeout(() => { if (!inboundRun && !visibleCustomerModal()) autoReaddMobile(key); }, 1500);
+    saveHeldMobile();
     inbound.customer = blankCustomer();
     state.bookingStatus = { kind: 'ok', text: 'Booking carried over from the inbound call.' };
     return {
@@ -5579,14 +5764,20 @@
     body.appendChild(element('div', 'kn-muted', 'Customer details stay in this page only and are wiped when the booking moves onto the new lead.'));
   }
 
+  /* On every lead of the customer the mobile was held for. */
   function renderMobileCard(draft, body) {
-    if (!inbound.mobile || draft.key !== inbound.mobileLead) return;
+    const here = heldMobileHere(draft.key);
+    if (here !== 'lead' && here !== 'same') return;
     const card = element('div', 'kn-bk-notice');
     const text = element('div', 'kn-bk-notice-text', 'Mobile from the inbound call: ');
-    text.appendChild(element('b', '', inbound.mobile));
+    text.appendChild(element('b', '', spacedMobile(inbound.mobile)));
+    if (inbound.mobileSavedAt) text.appendChild(document.createTextNode(` (put back at ${new Date(inbound.mobileSavedAt).toTimeString().slice(0, 5)})`));
     card.appendChild(text);
     const actions = element('div', 'kn-bk-notice-actions');
-    actions.appendChild(button('Re-add mobile', 'kn-outline-accent', readdMobile));
+    actions.appendChild(button('Re-add mobile', 'kn-outline-accent', () => readdMobile()));
+    actions.appendChild(button('Copy', '', () => {
+      try { navigator.clipboard.writeText(inbound.mobile).then(() => showToast('Mobile copied')); } catch (error) { showToast('Could not copy'); }
+    }));
     actions.appendChild(button('Forget', '', () => { forgetInboundCustomer(); renderPalette(); }));
     card.appendChild(actions);
     body.appendChild(card);
@@ -6491,6 +6682,7 @@
      without a page refresh. Drafts and settings stay in localStorage. */
   function stopKonnectNotes(message) {
     clearInterval(updateTimer);
+    clearInterval(mobileWatchTimer);
     clearTimeout(firstUpdateCheck);
     try { if (state.booking) saveDraftNow(); } catch (error) { /* keep going */ }
     clearTimeout(state.scanTimer);
@@ -6505,7 +6697,7 @@
     ['change', 'focusout', 'click'].forEach((type) =>
       document.removeEventListener(type, onLeadActivity, true));
     window.removeEventListener('resize', positionPalette);
-    forgetInboundCustomer();
+    forgetInboundCustomer({ keepStored: true });
     [PALETTE_ID, STYLE_ID, LAUNCHER_SECTION_ID, INBOUND_LAUNCHER_ID, SHEET_TOAST_ID].forEach((id) => document.getElementById(id)?.remove());
     try { delete window.KonnectNotes; } catch (error) { window.KonnectNotes = undefined; }
     showToast(typeof message === 'string' && message
@@ -6534,6 +6726,11 @@
   KN.mobileStateFrom = mobileStateFrom;
   KN.autoReaddMobile = autoReaddMobile;
   KN.inboundHeld = inbound;
+  KN.sameCustomer = sameCustomer;
+  KN.spacedMobile = spacedMobile;
+  KN.watchInboundMobile = watchInboundMobile;
+  KN.restoreHeldMobile = restoreHeldMobile;
+  KN.activityLines = () => activityLog.slice();
   KN.customerNameFor = customerNameFor;
   KN.sheetRowSelfTest = sheetRowSelfTest;
   KN.buildBookingCheck = buildBookingCheck;
@@ -6542,6 +6739,10 @@
   KN.recordBookingCheck = recordBookingCheck;
 
   init();
+  if (ownerTools()) {
+    restoreHeldMobile();
+    mobileWatchTimer = setInterval(watchInboundMobile, 2000);
+  }
   updateTimer = setInterval(() => checkForUpdate(true), UPDATE_CHECK_EVERY);
   firstUpdateCheck = setTimeout(() => checkForUpdate(true), 20000);
 })();
